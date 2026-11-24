@@ -1872,7 +1872,7 @@ static LDS float kx_sa[2][GK_T * GK_KB] __attribute__((aligned(32))); /* ie_gemm
  * (not the fp16 WMMA of ie_gemm_q4kr: da asum overflows fp16 for the large
  * activations of some flint layers). Not bitwise equal to decode (another
  * order of the float sums). */
-KERNEL ie_gemm_kx(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb, const G u32 *list,
+static inline __attribute__((always_inline)) void ie_gemm_kx_body(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb, const G u32 *list,
                   const G u32 *offs, u32 np, u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind, const G u8 *res, u32 rs) {
   /* nb % GK_KB == 0 (src/hip.c checks): no partial K chunk */
   const u32 e = list ? tokid() : 0u;
@@ -2081,6 +2081,18 @@ KERNEL ie_gemm_kx(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u3
 #undef GK_FETCH_W
 #undef GK_FETCH_X
 #undef GK_STORE_X
+}
+/* kind is a launch constant: one straight-line body per kind (no scalar branches in the K loop), generic otherwise */
+KERNEL ie_gemm_kx(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb, const G u32 *list,
+                  const G u32 *offs, u32 np, u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind, const G u8 *res, u32 rs) {
+  switch (kind) {
+  case 0u: ie_gemm_kx_body(qw0, qs0, X, Y, rows, nb, list, offs, np, qwn, qsn, xs, ys, xdiv, 0u, res, rs); break;
+  case 3u: ie_gemm_kx_body(qw0, qs0, X, Y, rows, nb, list, offs, np, qwn, qsn, xs, ys, xdiv, 3u, res, rs); break;
+  case 5u: ie_gemm_kx_body(qw0, qs0, X, Y, rows, nb, list, offs, np, qwn, qsn, xs, ys, xdiv, 5u, res, rs); break;
+  case 6u: ie_gemm_kx_body(qw0, qs0, X, Y, rows, nb, list, offs, np, qwn, qsn, xs, ys, xdiv, 6u, res, rs); break;
+  case 8u: ie_gemm_kx_body(qw0, qs0, X, Y, rows, nb, list, offs, np, qwn, qsn, xs, ys, xdiv, 8u, res, rs); break;
+  default: ie_gemm_kx_body(qw0, qs0, X, Y, rows, nb, list, offs, np, qwn, qsn, xs, ys, xdiv, kind, res, rs); break;
+  }
 }
 
 /* Q4_K x fp16 activations for prompt chunks (ie_gemm_q4k_h). The Q8
