@@ -14,6 +14,23 @@
 #include "../core/ie_core.h"
 #include "../core/ie_ext.h"
 #include "ie_wmma_gfx11.inc"
+#if defined(__gfx1100__) /* native gfx11 WMMA: C element v of lane half h is row 2 v + h; A and B fragments replicated */
+#define IE_NPERM(t_) (((t_) & ~15u) | (((t_) & 1u) << 3) | (((t_) & 15u) >> 1))
+#define IE_NROW(h_, v_) (2u * (v_) + (h_))
+#define IE_BOFF(h_) 0u
+#define IE_HZ(h_) 0u
+#define IE_WMMA_I8(a_, b_, c_) __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(1, a_, 1, b_, c_, 0)
+#define IE_MINWMMA(a_, b_, c_) __builtin_bit_cast(f8, __builtin_amdgcn_wmma_f32_16x16x16_f16_w32( \
+    __builtin_shufflevector(a_, (hk8)(0.0f), 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), \
+    __builtin_shufflevector(b_, (hk8)(0.0f), 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), c_))
+#else
+#define IE_NPERM(t_) (t_)
+#define IE_NROW(h_, v_) (8u * (h_) + (v_))
+#define IE_BOFF(h_) (16u * (h_))
+#define IE_HZ(h_) (h_)
+#define IE_WMMA_I8(a_, b_, c_) __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a_, 1, b_, c_, 0)
+#define IE_MINWMMA(a_, b_, c_) __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_, b_, c_)
+#endif
 
 #define G __attribute__((address_space(1))) /* global memory */
 #define LDS __attribute__((address_space(3), loader_uninitialized))
@@ -1548,7 +1565,7 @@ KERNEL ie_gemm_q8r(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y,
       *(LDSP u32x4 *)(gr_x[bf_] + (p >> 3) * GR_LS + (p & 7u) * 16u) = rx[i];                                   \
     }                                                                                                           \
     if (t0 * GR_SPT < GR_R) _Pragma("unroll") for (u32 q = 0; q < GR_SPT; q++)                                   \
-      _Pragma("unroll") for (u32 k = 0; k < GR_KB; k++) gr_sw[bf_][k * GR_R + t0 * GR_SPT + q] = (float)rsw[q][k]; \
+      _Pragma("unroll") for (u32 k = 0; k < GR_KB; k++) gr_sw[bf_][k * GR_R + IE_NPERM(t0 * GR_SPT + q)] = (float)rsw[q][k]; \
     if (t0 < GR_T * GR_KB) gr_sx[bf_][t0] = rsx;                                                                \
   } while (0)
   GR_FETCH_W(wa, 0u);
@@ -1571,14 +1588,34 @@ KERNEL ie_gemm_q8r(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y,
       if (k >= nk) break;
       u32x4 b[GR_WJ];
 #pragma unroll
-      for (u32 j = 0; j < GR_WJ; j++) b[j] = *(const LDSP u32x4 *)(lx + (16u * j + (l & 15u)) * GR_LS + k * 32u + 16u * h);
-      const v8i zm = (v8i)(0x4B400000); /* see ie_gemm_q8 */
+      for (u32 j = 0; j < GR_WJ; j++) b[j] = *(const LDSP u32x4 *)(lx + (16u * j + (l & 15u)) * GR_LS + k * 32u + IE_BOFF(h));
+      #if defined(__gfx1100__) /* the second 16 K bytes of the block */
+      u32x4 b1n[GR_WJ];
+#pragma unroll
+      for (u32 j = 0; j < GR_WJ; j++) b1n[j] = *(const LDSP u32x4 *)(lx + (16u * j + (l & 15u)) * GR_LS + k * 32u + 16u);
+#endif
+const v8i zm = (v8i)(0x4B400000); /* see ie_gemm_q8 */
       float dx[GR_WJ];
 #pragma unroll
       for (u32 j = 0; j < GR_WJ; j++) dx[j] = lsx[(16u * j + (l & 15u)) * GR_KB + k];
 #pragma unroll
       for (u32 i = 0; i < GR_WI; i++) { /* one row tile at a time (fewer registers) */
         v8i c[GR_WJ];
+#if defined(__gfx1100__)
+        /* lane half h loaded bytes 16 h .. 16 h + 15 of the block: swap with the other half for the whole 32 */
+        u32x4 wo;
+        wo.x = __builtin_amdgcn_permlanex16(wa[k][i].x, wa[k][i].x, 0x76543210u, 0xfedcba98u, 0, 0);
+        wo.y = __builtin_amdgcn_permlanex16(wa[k][i].y, wa[k][i].y, 0x76543210u, 0xfedcba98u, 0, 0);
+        wo.z = __builtin_amdgcn_permlanex16(wa[k][i].z, wa[k][i].z, 0x76543210u, 0xfedcba98u, 0, 0);
+        wo.w = __builtin_amdgcn_permlanex16(wa[k][i].w, wa[k][i].w, 0x76543210u, 0xfedcba98u, 0, 0);
+        const u32x4 q0 = h ? wo : wa[k][i], q1 = h ? wa[k][i] : wo;
+#pragma unroll
+        for (u32 j = 0; j < GR_WJ; j++)
+          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(1, __builtin_bit_cast(ie11_i4, q0), 1, __builtin_bit_cast(ie11_i4, b[j]), zm, 0);
+#pragma unroll
+        for (u32 j = 0; j < GR_WJ; j++)
+          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(1, __builtin_bit_cast(ie11_i4, q1), 1, __builtin_bit_cast(ie11_i4, b1n[j]), c[j], 0);
+#else
         const v2i a0 = {(int)wa[k][i].x, (int)wa[k][i].y}, a1 = {(int)wa[k][i].z, (int)wa[k][i].w};
 #pragma unroll
         for (u32 j = 0; j < GR_WJ; j++) {
@@ -1590,6 +1627,7 @@ KERNEL ie_gemm_q8r(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y,
           const v2i b1 = {(int)b[j].z, (int)b[j].w};
           c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1, 1, b1, c[j], 0);
         }
+#endif
         const f8 sw = *(const LDSP f8 *)(lsw + k * GR_R + wr + 16u * i + 8u * h);
 #pragma unroll
         for (u32 j = 0; j < GR_WJ; j++) acc[i][j] += (sw * dx[j]) * (__builtin_bit_cast(f8, c[j]) - 12582912.0f);
@@ -1611,7 +1649,7 @@ KERNEL ie_gemm_q8r(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float *y,
       const u32 t = tbase + 16u * j + (l & 15u);
       if (t >= T) continue;
       for (u32 v = 0; v < 8u; v++) {
-        const u32 r = rbase + wr + 16u * i + 8u * h + v;
+        const u32 r = rbase + wr + 16u * i + IE_NROW(h, v);
         if (r < rows) y[t * ys + r] = epilogue(acc[i][j][v], r, bias, res ? res + t * rs : res);
       }
     }
@@ -1703,7 +1741,7 @@ KERNEL ie_gemm_q4kr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y
     if (t0 < GK_R) {                                                                                            \
       hk4 mh_;                                                                                                  \
       _Pragma("unroll") for (u32 k = 0; k < GK_KB; k++) {                                                       \
-        gk_sw[bf_][k * GK_R + t0] = (float)rdd[0] * (float)(rsw[k] & 63u);                                     \
+        gk_sw[bf_][k * GK_R + IE_NPERM(t0)] = (float)rdd[0] * (float)(rsw[k] & 63u);                                     \
         mh_[k] = (f16)(-((float)rdd[1] * (float)(rsw[k] >> 8)));                                                \
       }                                                                                                         \
       gk_mh[bf_][t0] = mh_;                                                                                     \
@@ -1731,8 +1769,13 @@ KERNEL ie_gemm_q4kr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y
       if (k >= nk) break;
       u32x4 b[GK_WJ];
 #pragma unroll
-      for (u32 j = 0; j < GK_WJ; j++) b[j] = *(const LDSP u32x4 *)(lx + (16u * j + (l & 15u)) * GK_LS + k * 32u + 16u * h);
-      const v8i zm = (v8i)(0x4B400000); /* see ie_gemm_q8 */
+      for (u32 j = 0; j < GK_WJ; j++) b[j] = *(const LDSP u32x4 *)(lx + (16u * j + (l & 15u)) * GK_LS + k * 32u + IE_BOFF(h));
+      #if defined(__gfx1100__) /* the second 16 K bytes of the block */
+      u32x4 b1n[GK_WJ];
+#pragma unroll
+      for (u32 j = 0; j < GK_WJ; j++) b1n[j] = *(const LDSP u32x4 *)(lx + (16u * j + (l & 15u)) * GK_LS + k * 32u + 16u);
+#endif
+const v8i zm = (v8i)(0x4B400000); /* see ie_gemm_q8 */
       float dx[GK_WJ];
 #pragma unroll
       for (u32 j = 0; j < GK_WJ; j++) dx[j] = lsx[(16u * j + (l & 15u)) * GK_KB + k];
@@ -1740,6 +1783,15 @@ KERNEL ie_gemm_q4kr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y
       for (u32 i = 0; i < GK_WI; i++) { /* one row tile at a time (fewer registers) */
         v8i c[GK_WJ];
         /* lane half h: weights 16 h .. 16 h + 15 = the low (h = 0) or high nibbles of the 16 bytes */
+#if defined(__gfx1100__)
+        const u32x4 n0 = wa[k][i] & 0x0F0F0F0Fu, n1 = (wa[k][i] >> 4) & 0x0F0F0F0Fu;
+#pragma unroll
+        for (u32 j = 0; j < GK_WJ; j++)
+          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(1, __builtin_bit_cast(ie11_i4, n0), 1, __builtin_bit_cast(ie11_i4, b[j]), zm, 0);
+#pragma unroll
+        for (u32 j = 0; j < GK_WJ; j++)
+          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(1, __builtin_bit_cast(ie11_i4, n1), 1, __builtin_bit_cast(ie11_i4, b1n[j]), c[j], 0);
+#else
         const u32x4 nb4 = h ? (wa[k][i] >> 4) & 0x0F0F0F0Fu : wa[k][i] & 0x0F0F0F0Fu;
         const v2i a0 = {(int)nb4.x, (int)nb4.y}, a1 = {(int)nb4.z, (int)nb4.w};
 #pragma unroll
@@ -1752,6 +1804,7 @@ KERNEL ie_gemm_q4kr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y
           const v2i b1 = {(int)b[j].z, (int)b[j].w};
           c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1, 1, b1, c[j], 0);
         }
+#endif
         const f8 sw = *(const LDSP f8 *)(lsw + k * GK_R + wr + 16u * i + 8u * h);
 #pragma unroll
         for (u32 j = 0; j < GK_WJ; j++) acc[i][j] += (sw * dx[j]) * (__builtin_bit_cast(f8, c[j]) - 12582912.0f); /* (da d sc) dq */
@@ -1763,15 +1816,15 @@ KERNEL ie_gemm_q4kr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y
       hk8 bm[GK_WJ];
 #pragma unroll
       for (u32 j = 0; j < GK_WJ; j++) {
-        const hk4 v = h ? z4 : gk_sh[bf][16u * j + (l & 15u)];
+        const hk4 v = IE_HZ(h) ? z4 : gk_sh[bf][16u * j + (l & 15u)];
         bm[j] = (hk8){v[0], v[1], v[2], v[3], 0, 0, 0, 0};
       }
 #pragma unroll
       for (u32 i = 0; i < GK_WI; i++) {
-        const hk4 v = h ? z4 : gk_mh[bf][wr + 16u * i + (l & 15u)];
+        const hk4 v = IE_HZ(h) ? z4 : gk_mh[bf][wr + 16u * i + (l & 15u)];
         const hk8 am = {v[0], v[1], v[2], v[3], 0, 0, 0, 0};
 #pragma unroll
-        for (u32 j = 0; j < GK_WJ; j++) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(am, bm[j], acc[i][j]);
+        for (u32 j = 0; j < GK_WJ; j++) acc[i][j] = IE_MINWMMA(am, bm[j], acc[i][j]);
       }
     }
     if (more) GK_STORE_X(bf ^ 1u); /* nobody reads that buffer in this chunk */
@@ -1789,7 +1842,7 @@ KERNEL ie_gemm_q4kr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y
       const u32 t = tbase + 16u * j + (l & 15u);
       if (t >= T) continue;
       for (u32 v = 0; v < 8u; v++) {
-        const u32 r = rbase + wr + 16u * i + 8u * h + v;
+        const u32 r = rbase + wr + 16u * i + IE_NROW(h, v);
         if (r < rows) y[t * ys + r] = epilogue(acc[i][j][v], r, bias, res ? res + t * rs : res);
       }
     }
@@ -2453,8 +2506,8 @@ KERNEL ie_gemm_q6kr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y
       *(LDSP u32x4 *)(g6_x[bf_] + (p >> 3) * G6_LS + (p & 7u) * 16u) = rx[i];                                   \
     }                                                                                                           \
     if (t0 < GK_R) _Pragma("unroll") for (u32 k = 0; k < GK_KB; k++) {                                       \
-      gk_sw[bf_][k * GK_R + t0] = (float)rdd * (float)(int)(signed char)(rsw[k] & 255u); /* d sc0 */           \
-      gk_mw[bf_][k * GK_R + t0] = (float)rdd * (float)(int)(signed char)(rsw[k] >> 8);   /* d sc1 */           \
+      gk_sw[bf_][k * GK_R + IE_NPERM(t0)] = (float)rdd * (float)(int)(signed char)(rsw[k] & 255u); /* d sc0 */           \
+      gk_mw[bf_][k * GK_R + IE_NPERM(t0)] = (float)rdd * (float)(int)(signed char)(rsw[k] >> 8);   /* d sc1 */           \
     }                                                                                                           \
     if (t0 < GK_T * GK_KB) gk_sx[bf_][t0] = rsx;                                                                \
   } while (0)
@@ -2481,11 +2534,18 @@ KERNEL ie_gemm_q6kr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y
       if (k >= nk) break;
       /* the standard K order: WMMA 1 = weights 0..15 (half 0), lane half h
        * bytes 8h .. 8h + 7; WMMA 2 = weights 16..31 (half 1), bytes 16 + 8h .. */
-      v2i b0[GK_WJ], b1[GK_WJ];
+#if defined(__gfx1100__)
+#define IE_Q6T ie11_i4
+#define IE_Q6O 0u
+#else
+#define IE_Q6T v2i
+#define IE_Q6O (8u * h)
+#endif
+      IE_Q6T b0[GK_WJ], b1[GK_WJ];
 #pragma unroll
       for (u32 j = 0; j < GK_WJ; j++) {
-        const LDSP u8 *pb = lx + (16u * j + (l & 15u)) * G6_LS + k * 32u + 8u * h;
-        b0[j] = *(const LDSP v2i *)pb, b1[j] = *(const LDSP v2i *)(pb + 16u);
+        const LDSP u8 *pb = lx + (16u * j + (l & 15u)) * G6_LS + k * 32u + IE_Q6O;
+        b0[j] = *(const LDSP IE_Q6T *)pb, b1[j] = *(const LDSP IE_Q6T *)(pb + 16u);
       }
       const v8i zm = (v8i)(0x4B400000); /* see ie_gemm_q8 */
       float dx[GK_WJ];
@@ -2496,12 +2556,20 @@ KERNEL ie_gemm_q6kr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y
         v8i c0[GK_WJ], c1[GK_WJ];
         /* lane half h: the q - 32 bytes (ie_q6k_sw) of words 2h, 2h + 1 of each half */
         const u32 wk[4] = {wa[k][i].x, wa[k][i].y, wa[k][i].z, wa[k][i].w};
+#if defined(__gfx1100__)
+        const ie11_i4 a0 = {(int)ie_q6k_sw(wk[0], ha[k][i].x, 0u, 0u), (int)ie_q6k_sw(wk[1], ha[k][i].x, 0u, 1u), (int)ie_q6k_sw(wk[2], ha[k][i].x, 0u, 2u), (int)ie_q6k_sw(wk[3], ha[k][i].x, 0u, 3u)};
+#else
         const v2i a0 = {(int)ie_q6k_sw(wk[2u * h], ha[k][i].x, 0u, 2u * h), (int)ie_q6k_sw(wk[2u * h + 1u], ha[k][i].x, 0u, 2u * h + 1u)};
+#endif
+#if defined(__gfx1100__)
+        const ie11_i4 a1 = {(int)ie_q6k_sw(wk[0], ha[k][i].y, 1u, 0u), (int)ie_q6k_sw(wk[1], ha[k][i].y, 1u, 1u), (int)ie_q6k_sw(wk[2], ha[k][i].y, 1u, 2u), (int)ie_q6k_sw(wk[3], ha[k][i].y, 1u, 3u)};
+#else
         const v2i a1 = {(int)ie_q6k_sw(wk[2u * h], ha[k][i].y, 1u, 2u * h), (int)ie_q6k_sw(wk[2u * h + 1u], ha[k][i].y, 1u, 2u * h + 1u)};
+#endif
 #pragma unroll
-        for (u32 j = 0; j < GK_WJ; j++) c0[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0, 1, b0[j], zm, 0);
+        for (u32 j = 0; j < GK_WJ; j++) c0[j] = IE_WMMA_I8(a0, b0[j], zm);
 #pragma unroll
-        for (u32 j = 0; j < GK_WJ; j++) c1[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1, 1, b1[j], zm, 0);
+        for (u32 j = 0; j < GK_WJ; j++) c1[j] = IE_WMMA_I8(a1, b1[j], zm);
         const f8 s0 = *(const LDSP f8 *)(lsw + k * GK_R + wr + 16u * i + 8u * h);
         const f8 s1 = *(const LDSP f8 *)(lmw + k * GK_R + wr + 16u * i + 8u * h);
 #pragma unroll
@@ -2528,7 +2596,7 @@ KERNEL ie_gemm_q6kr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y
       const u32 t = tbase + 16u * j + (l & 15u);
       if (t >= T) continue;
       for (u32 v = 0; v < 8u; v++) {
-        const u32 r = rbase + wr + 16u * i + 8u * h + v;
+        const u32 r = rbase + wr + 16u * i + IE_NROW(h, v);
         if (r < rows) y[t * ys + r] = epilogue(acc[i][j][v], r, bias, res ? res + t * rs : res);
       }
     }
