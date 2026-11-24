@@ -271,6 +271,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_GEMM_RAW_Q2K, K_GEMM_RAW_IQ2XXS, K_GEMM_RAW_IQ2XS, K_GEMM_RAW_IQ3XXS, K_GEMM_RAW_IQ1S, K_GEMM_RAW_IQ2S, K_GEMM_RAW_IQ1M, K_GEMM_RAW_IQ3S,
        K_GEMM_RAWI_Q2K, K_GEMM_RAWI_IQ2XXS, K_GEMM_RAWI_IQ2XS, K_GEMM_RAWI_IQ3XXS, K_GEMM_RAWI_IQ1S, K_GEMM_RAWI_IQ2S, K_GEMM_RAWI_IQ1M, K_GEMM_RAWI_IQ3S, K_ATTN_LONG, K_ATTN_PL, K_TOPK_MAX, K_TOPK_SEL, K_GEMV_RAW_TR8_M, K_RMSNORM_F, K_GDN1P, K_GEMV_Q8_TS, K_ATTN_LONG_E, K_ATTN_SPLIT_TP, K_DF_ATTN_G, K_GEMV_Q4K_TS16, K_GEMV_Q4K_TS4, K_GEMV_Q6K_TS16, K_GEMV_Q6K_TS4, K_COPY_LIST, K_QKN_ROPE_KV_ROT, K_ATTN_UNROT, K_VRES, K_GATE, K_GEMV_RAW_TR4_M, K_GEMV_RAW_SWIGLU, K_GEMV_RAW_SWIGLU_TR4, K_GEMV_RAW_SWIGLU_TR8,
        K_GEMV_IQ4XS_TR16,
+       K_GEMV_Q5K_TR4, K_GEMV_Q5K_TR8, K_GEMV_Q5K_TR16,
        K_GEMM_RAW32_Q2K, K_GEMM_RAW32_IQ2XXS, K_GEMM_RAW32_IQ2XS, K_GEMM_RAW32_IQ3XXS, K_GEMM_RAW32_IQ1S, K_GEMM_RAW32_IQ2S, K_GEMM_RAW32_IQ1M, K_GEMM_RAW32_IQ3S,
        K_GEMM_RQ_SWIGLU,
        K_GEMM_RQ_T16_Q2K, K_GEMM_RQ_T16_IQ2XXS, K_GEMM_RQ_T16_IQ2XS, K_GEMM_RQ_T16_IQ3XXS, K_GEMM_RQ_T16_IQ1S, K_GEMM_RQ_T16_IQ2S, K_GEMM_RQ_T16_IQ1M, K_GEMM_RQ_T16_IQ3S,
@@ -396,6 +397,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_gemm_rq_q2k", "ie_gemm_rq_iq2xxs", "ie_gemm_rq_iq2xs", "ie_gemm_rq_iq3xxs", "ie_gemm_rq_iq1s", "ie_gemm_rq_iq2s", "ie_gemm_rq_iq1m", "ie_gemm_rq_iq3s",
                "ie_gemm_ri_q2k", "ie_gemm_ri_iq2xxs", "ie_gemm_ri_iq2xs", "ie_gemm_ri_iq3xxs", "ie_gemm_ri_iq1s", "ie_gemm_ri_iq2s", "ie_gemm_ri_iq1m", "ie_gemm_ri_iq3s", "ie_attn_long", "ie_attn_pl", "ie_topk_max", "ie_topk_sel", "ie_gemv_raw_tr8_m", "ie_rmsnorm_f", "ie_gdn1p", "ie_gemv_q8q8_ts", "ie_attn_long_e", "ie_attn_split_tp", "ie_df_attn_g", "ie_gemv_q4kq8_ts16", "ie_gemv_q4kq8_ts4", "ie_gemv_q6kq8_ts16", "ie_gemv_q6kq8_ts4", "ie_copy_list", "ie_qkn_rope_kv_rot", "ie_attn_unrot", "ie_vres", "ie_gate", "ie_gemv_raw_tr4_m", "ie_gemv_raw_swiglu", "ie_gemv_raw_swiglu_tr4", "ie_gemv_raw_swiglu_tr8",
                "ie_gemv_iq4xsq8_tr16",
+               "ie_gemv_q5kq8_tr4", "ie_gemv_q5kq8_tr8", "ie_gemv_q5kq8_tr16",
                "ie_gemm_rq32_q2k", "ie_gemm_rq32_iq2xxs", "ie_gemm_rq32_iq2xs", "ie_gemm_rq32_iq3xxs", "ie_gemm_rq32_iq1s", "ie_gemm_rq32_iq2s", "ie_gemm_rq32_iq1m", "ie_gemm_rq32_iq3s",
                "ie_gemm_rq_swiglu",
                "ie_gemm_rq_t16_q2k", "ie_gemm_rq_t16_iq2xxs", "ie_gemm_rq_t16_iq2xs", "ie_gemm_rq_t16_iq3xxs", "ie_gemm_rq_t16_iq1s", "ie_gemm_rq_t16_iq2s", "ie_gemm_rq_t16_iq1m", "ie_gemm_rq_t16_iq3s",
@@ -743,6 +745,7 @@ typedef struct {
   int has_tr4m;            /* the code object has ie_gemv_raw_tr4_m (2 to 4 tokens, several raw GEMVs in one launch) */
   int has_raw_swiglu;      /* the code object has ie_gemv_raw_swiglu[|_tr4|_tr8] (fused gate + up + SwiGLU + Q8) */
   int has_iq4tr8;          /* the code object has ie_gemv_iq4xsq8_tr8 (IQ4_XS, 5 to 8 tokens, 2 rows per wave) */
+  int has_q5ktr;           /* the code object has ie_gemv_q5kq8_tr4 / _tr8 / _tr16 (Q5_K, 2 to 16 tokens) */
   int has_iq4tr16;         /* the code object has ie_gemv_iq4xsq8_tr16 (IQ4_XS, up to 16 tokens, 2 rows per wave) */
   int has_rq32;            /* the code object has ie_gemm_rq32_* (128x32 short-prefill raw WMMA) */
   int has_rq_swiglu;       /* the code object has ie_gemm_rq_swiglu (fused dual-matrix prefill SwiGLU) */
@@ -2560,6 +2563,11 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     if (i == K_QKN_ROPE_KV_ROT || i == K_ATTN_UNROT) { /* optional: IE_KV_ROT=1 needs both */
       const int ok = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       b->kvrot = i == K_QKN_ROPE_KV_ROT ? ok : b->kvrot && ok;
+      continue;
+    }
+    if (i >= K_GEMV_Q5K_TR4 && i <= K_GEMV_Q5K_TR16) { /* optional: without them Q5_K runs one token at a time */
+      const int ok = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
+      b->has_q5ktr = i == K_GEMV_Q5K_TR4 ? ok : b->has_q5ktr && ok;
       continue;
     }
     if (i == K_GEMV_IQ4XS_TR16) {
@@ -5218,6 +5226,15 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             } else launch(b, K_GEMV_IQ4XS_TR, gemv_groups(rows), ta);
             t0 += TT;
           }
+          break;
+        }
+        static int q5tr = -1; /* IE_Q5K_TR=0: short Q5_K runs one token at a time */
+        if (q5tr < 0) q5tr = !(getenv("IE_Q5K_TR") && getenv("IE_Q5K_TR")[0] == '0');
+        if (T > 1u && T <= 16u && o->kind == OP_GEMV_Q5K && b->m->arch != ARCH_FLINT && q5tr && b->has_q5ktr && !mk.rec && !NW) {
+          u32 xs = g->bufs[o->a].stride, ys = g->bufs[o->b].stride, rs = o->res >= 0 ? g->bufs[o->res].stride : 0u;
+          void *ta[] = {&w0, &w1, &A, &B, &rows, &nb, &T, &bias, &R, &xs, &ys, &rs};
+          const u32 g16 = (rows + 15u) / 16u;
+          launch(b, T <= 4u ? K_GEMV_Q5K_TR4 : T <= 8u ? K_GEMV_Q5K_TR8 : K_GEMV_Q5K_TR16, g16 >= 253u && g16 <= 256u ? 257u : g16, ta);
           break;
         }
         if (T > 1u) { /* all tokens: ie_gemm_kx (WMMA, GK_R x GK_T per workgroup) or ie_gexp_t */
@@ -9221,7 +9238,8 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
                                  k == OP_VCLIP || k == OP_ATTN_RES || k == OP_LOOP_GATE || k == OP_SCONV ||
                                  k == OP_REL_ATTN || k == OP_LOGIT_CAP)
                               :
-                    k == OP_GDN || ((k == OP_GEMV_Q8 || k == OP_GEMV_Q4K || k == OP_GEMV_Q6K || k == OP_GEMV_F32 || k == OP_GEMV_RAW || k == OP_GEMV_IQ4XS) && !nobatch) || k == OP_RMSNORM || k == OP_QUANT || k == OP_SWIGLU ||
+                    k == OP_GDN || ((k == OP_GEMV_Q8 || k == OP_GEMV_Q4K || k == OP_GEMV_Q6K || k == OP_GEMV_F32 || k == OP_GEMV_RAW || k == OP_GEMV_IQ4XS) && !nobatch) ||
+                    (k == OP_GEMV_Q5K && !nobatch && !g->ops[i].v && !b->d[i].nw) /* no bias or fused norm in its batch path */ || k == OP_RMSNORM || k == OP_QUANT || k == OP_SWIGLU ||
                     k == OP_QKN_ROPE_KV || k == OP_COPY || k == OP_DF_CONV || k == OP_DF_QKV || k == OP_DF_ATTN || (k == OP_ATTN && (int)T >= gmin) /* the fast (not bitwise) prefill path */
                     || (k == OP_ATTN && b->attn_split && T <= b->at_tmax && b->at_part); /* verify: ie_attn_split_t (bitwise) */
     if (all) launch_op(b, i, 0, toks[0], pos, T, slot, wfrom);

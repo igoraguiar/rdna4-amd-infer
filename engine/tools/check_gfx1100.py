@@ -23,8 +23,8 @@ ENV = {**os.environ, "LD_LIBRARY_PATH": os.environ.get("ROCM_PATH", "/opt/rocm/c
        "PYTHONDONTWRITEBYTECODE": "1"}
 
 
-def run(args, tag, timeout=120):
-    result = subprocess.run([str(a) for a in args], cwd=ENGINE, env=ENV,
+def run(args, tag, timeout=120, **env):
+    result = subprocess.run([str(a) for a in args], cwd=ENGINE, env={**ENV, **env},
                             capture_output=True, timeout=timeout)
     (BUILD / (tag + ".stdout")).write_bytes(result.stdout)
     (BUILD / (tag + ".stderr")).write_bytes(result.stderr)
@@ -74,6 +74,16 @@ def tiny_checks():
                         "--tokens", prompt, "--n", "8", "--ctx", "256", "--draft", "0",
                         "--chunk", str(chunk)], f"{name}-chunk-{chunk}")
             outputs.append(next(line for line in text.splitlines() if line.startswith("ids:")))
+        # The launcher's threshold: 2..16 tokens on the token-reuse kernels
+        # (Q5_K: tr4 / tr8 / tr16). They are meant to be bitwise equal to
+        # one-token GEMVs, so compare with IE_Q5K_TR=0 too.
+        for chunk in (4, 8, 16, 128):
+            for tr in ("1", "0"):
+                text = run([BUILD / "ie-run", model, "--backend", "gpu", "--hsaco", BUILD / "ie_kernels.hsaco",
+                            "--tokens", prompt, "--n", "8", "--ctx", "256", "--draft", "0",
+                            "--chunk", str(chunk)], f"{name}-chunk-{chunk}-min17-tr{tr}",
+                           IE_GEMM_MIN="17", IE_Q5K_TR=tr)
+                outputs.append(next(line for line in text.splitlines() if line.startswith("ids:")))
         row["prefill_chunks_match"] = len(set(outputs)) == 1
         if not row["prefill_chunks_match"]:
             raise AssertionError(f"{name}: chunked prefill tokens differ; see {BUILD}")

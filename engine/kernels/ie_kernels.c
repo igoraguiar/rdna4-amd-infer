@@ -8147,6 +8147,115 @@ KERNEL ie_gemv_iq4xsq8_tr16(const G u32 *qw, const G u16 *qs, const G u8 *xq, G 
                             const G float *bias, const G float *res, u32 xs, u32 ys, u32 rs) {
   gemv_iq4xs_tr_run(IQ4_TR16_T, qw, qs, xq, y, rows, nb, T, bias, res, xs, ys, rs);
 }
+/* MAT_Q5K for 2 to 16 tokens, 2 rows per wave: the weights are read once; per (row, token) the blocks per lane and
+ * the two fmas are those of gemv_q5kq8_rows in the same order (bitwise equal). As gemv_iq4xs_tr_run, plus the
+ * high-bit word of each block and the min term. rows / 16 workgroups. */
+#define Q5K_TR_R 2u
+static inline __attribute__((always_inline)) void gemv_q5k_tr_run(const u32 MAXT, const G u32 *qw, const G u16 *qs,
+                                                                  const G u8 *xq, G float *y, u32 rows, u32 nb, u32 T,
+                                                                  const G float *bias, const G float *res, u32 xs,
+                                                                  u32 ys, u32 rs) {
+#pragma clang fp contract(off)
+  const u32 r0 = ie_gemv_row(wgid(), (u32)__builtin_amdgcn_readfirstlane(tid() >> 5)) * Q5K_TR_R, l = lane();
+  if (r0 >= rows || T == 0u) return;
+  const G u16 *smr[Q5K_TR_R];
+  const G f16 *ddr[Q5K_TR_R];
+  const G u32 *hwr[Q5K_TR_R];
+  u32 rr[Q5K_TR_R];
+  float acc[Q5K_TR_R][16];
+#pragma clang loop unroll(full)
+  for (u32 q = 0; q < Q5K_TR_R; q++) {
+    rr[q] = r0 + q < rows ? r0 + q : r0; /* a row past the end: row r0 again, not stored */
+    smr[q] = qs + ie_q4k_sm(rr[q], 0u, nb);
+    ddr[q] = (const G f16 *)qs + ie_q4k_dd(rows, rr[q], 0u, nb);
+    hwr[q] = qw + ie_q5k_hw(rows, rr[q], 0u, nb);
+#pragma clang loop unroll(full)
+    for (u32 j = 0; j < MAXT; j++) acc[q][j] = 0.0f;
+  }
+  for (u32 t = 0; ie_lane_blk(l, t) < nb; t += GEMV_U) {
+    u32x4 w4[GEMV_U][Q5K_TR_R];
+    u32 hb[GEMV_U][Q5K_TR_R], sm[GEMV_U][Q5K_TR_R], bk[GEMV_U];
+    float dv[GEMV_U][Q5K_TR_R], mv[GEMV_U][Q5K_TR_R];
+    int ok[GEMV_U];
+    for (u32 k = 0; k < GEMV_U; k++) { /* the weight loads of the step first */
+      ok[k] = ie_lane_blk(l, t + k) < nb;
+      bk[k] = ok[k] ? ie_lane_blk(l, t + k) : ie_lane_blk(l, t);
+      for (u32 q = 0; q < Q5K_TR_R; q++) {
+        w4[k][q] = *(const G u32x4 *)(qw + ie_q4_dst_word(rr[q], bk[k], 0u, nb));
+        hb[k][q] = hwr[q][bk[k]];
+        sm[k][q] = smr[q][bk[k]];
+        dv[k][q] = (float)ddr[q][(bk[k] >> 3) * 2u], mv[k][q] = (float)ddr[q][(bk[k] >> 3) * 2u + 1u];
+      }
+    }
+    for (u32 k = 0; k < GEMV_U; k++) {
+      if (!ok[k]) continue; /* past nb (only some lanes, at the end): the sums stay */
+      const u32 b = bk[k];
+      u32 wm[Q5K_TR_R][8];
+      float sc[Q5K_TR_R], mm[Q5K_TR_R];
+      for (u32 q = 0; q < Q5K_TR_R; q++) {
+        const u32 wq[4] = {w4[k][q].x, w4[k][q].y, w4[k][q].z, w4[k][q].w};
+        for (u32 w = 0; w < 4u; w++) { /* as ie_q5k_word */
+          wm[q][2u * w] = (wq[w] & 0x0F0F0F0Fu) | (ie_spread4(hb[k][q] >> (4u * w)) << 4u);
+          wm[q][2u * w + 1u] = ((wq[w] >> 4u) & 0x0F0F0F0Fu) | (ie_spread4(hb[k][q] >> (16u + 4u * w)) << 4u);
+        }
+        sc[q] = dv[k][q] * (float)(sm[k][q] & 63u);
+        mm[q] = mv[k][q] * (float)(sm[k][q] >> 8);
+      }
+#pragma clang loop unroll(full)
+      for (u32 j = 0; j < MAXT; j++) {
+        if (j < T) { /* uniform */
+          const G u8 *xj = xq + (unsigned long)j * xs;
+          const G u32 *aw = (const G u32 *)xj;
+          const u32x4 a0 = *(const G u32x4 *)(aw + b * 8u), a1 = *(const G u32x4 *)(aw + b * 8u + 4u);
+          const float da = ((const G float *)(xj + 32u * nb))[b];
+          const float x = da * (float)(int)((const G u32 *)(xj + 36u * nb))[b];
+          const u32 av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+          for (u32 q = 0; q < Q5K_TR_R; q++) {
+            u32 d = 0u;
+            for (u32 w = 0; w < 4u; w++) d = ie_dot4_us(ie_dot4_us(d, wm[q][2u * w], av[w]), wm[q][2u * w + 1u], av[4u + w]);
+            acc[q][j] = __builtin_fmaf(-mm[q], x, __builtin_fmaf(sc[q] * (float)(int)d, da, acc[q][j]));
+          }
+        }
+      }
+    }
+  }
+  /* lane t (< T) finishes token t with the sums of lane 0 */
+  float o[Q5K_TR_R];
+#pragma clang loop unroll(full)
+  for (u32 q = 0; q < Q5K_TR_R; q++) {
+    o[q] = 0.0f;
+#pragma clang loop unroll(full)
+    for (u32 j = 0; j < MAXT; j++) {
+      if (j < T) {
+        const float s = I2F(__builtin_amdgcn_readlane(F2I(wave_tree_f(acc[q][j])), 0));
+        if (l == j) o[q] = s;
+      }
+    }
+  }
+  if (l < T) {
+    const G float *rt = res ? (const G float *)((const G u8 *)res + (unsigned long)l * rs) : res;
+    G float *yt = (G float *)((G u8 *)y + (unsigned long)l * ys);
+    for (u32 q = 0; q < Q5K_TR_R; q++) {
+      if (r0 + q >= rows) continue;
+      float v = o[q];
+      if (bias) v = v + bias[r0 + q];
+      if (rt) v = rt[r0 + q] + v;
+      yt[r0 + q] = v;
+    }
+  }
+}
+KERNEL ie_gemv_q5kq8_tr4(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb, u32 T,
+                         const G float *bias, const G float *res, u32 xs, u32 ys, u32 rs) {
+  gemv_q5k_tr_run(4u, qw, qs, xq, y, rows, nb, T, bias, res, xs, ys, rs);
+}
+KERNEL ie_gemv_q5kq8_tr8(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb, u32 T,
+                         const G float *bias, const G float *res, u32 xs, u32 ys, u32 rs) {
+  gemv_q5k_tr_run(8u, qw, qs, xq, y, rows, nb, T, bias, res, xs, ys, rs);
+}
+KERNEL ie_gemv_q5kq8_tr16(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb, u32 T,
+                          const G float *bias, const G float *res, u32 xs, u32 ys, u32 rs) {
+  gemv_q5k_tr_run(16u, qw, qs, xq, y, rows, nb, T, bias, res, xs, ys, rs);
+}
 #include "ie_raw_swiglu.inc"
 #endif /* !IE_MEGA */
 

@@ -17,9 +17,9 @@ export LD_LIBRARY_PATH="$ROCM_PATH/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # Qwen's legacy Q5_K->Q8 default wastes memory and requantizes this model.
 export IE_Q5K_NATIVE=${IE_Q5K_NATIVE:-1}
 export IE_EMBED_HOST=${IE_EMBED_HOST:-0}
-# Native Q5_K projections exceed the old short-token staging buffer; use
-# matrix cores from T=2 instead of rereading each matrix for every token.
-export IE_GEMM_MIN=${IE_GEMM_MIN:-2}
+# 2..16 tokens use the token-reuse GEMV kernels (Q5_K: ie_gemv_q5kq8_tr*);
+# the 64-token WMMA tiles cost a whole tile below that (T=2: 177 vs 29 ms).
+export IE_GEMM_MIN=${IE_GEMM_MIN:-17}
 # These optional modules and persistent-kernel presets target gfx12.
 export IE_SALUKI_KERNELS=0 IE_INKLING_KERNELS=0 IE_MK=0
 if [ ! -f "$model_path" ]; then
