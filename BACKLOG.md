@@ -4,3 +4,18 @@
 - [ ] Image input support
 - [ ] Improved prompt processing speed - Goal is near 1300 tok/s
 - [ ] Improved token generation speed - Gol is around 100 tok/s
+
+## 2x2 wave tiling in ie_gemm_kx: tried, slower (2026-11-24)
+KX_WI=2 x KX_WJ=2 per wave (4 row waves x 2 token waves, GK_R stays 128, hip.c
+unchanged), `make gfx1100-check` passed. Cold 3,104-token prefill: chunk 512
+~940 -> ~880 tok/s, chunk 128 ~800 -> ~745. Reverted. Likely cause (not
+profiled): halves LDS B loads per WMMA but doubles the A nibble unpack per
+WMMA (one unpack feeds 2 WMMA pairs instead of 4), and unpack/scale math are
+the measured VALU costs. Untried: more tokens per wave (WJ=8, GK_T=128), which
+needs hip.c's 64-token grid changed.
+
+### Follow-up: 128 tokens per workgroup (KX_T=128) worked
+`ie_gemm_kx`: KX_T=128 tokens per workgroup, 16 rows x 128 tokens per wave, processed KX_JG=2 token
+tiles at a time (the unpacked weights are reused across all 8; JG=4 spilled 193 VGPRs, JG=2 and 1: 0
+spills). src/hip.c grids use (T + 127) / 128. Cold 3,104-token prefill: chunk 512 ~940 -> ~990 tok/s,
+chunk 128 ~800 -> ~830. `make gfx1100-check` passes. Not verified: real-model greedy output, gfx12 build.

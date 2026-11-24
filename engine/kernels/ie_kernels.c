@@ -1862,7 +1862,7 @@ static inline __attribute__((always_inline)) u32x4 kx_nib(u32x4 w, u32 hb, u32 k
   }
   return n;
 }
-static LDS float kx_sa[2][GK_T * GK_KB] __attribute__((aligned(32))); /* ie_gemm_kx: da asum per (token, block) */
+static LDS float kx_sa[2][128u * GK_KB] __attribute__((aligned(32))); /* ie_gemm_kx: da asum per (token, block) */
 /* ie_gemm_q4kr for MAT_Q4K (kind 3), MAT_Q5K (5: the high bit added to the
  * nibble bytes) and MAT_IQ4XS (6: the nibbles mapped to the int8 table, the
  * scale d (ls - 32), no min term), by groups like ie_gexp_t: group e = grid
@@ -1872,26 +1872,36 @@ static LDS float kx_sa[2][GK_T * GK_KB] __attribute__((aligned(32))); /* ie_gemm
  * (not the fp16 WMMA of ie_gemm_q4kr: da asum overflows fp16 for the large
  * activations of some flint layers). Not bitwise equal to decode (another
  * order of the float sums). */
+#ifndef KX_T
+#define KX_T 128u /* tokens per workgroup (src/hip.c: KX_T) */
+#endif
+#define KX_WJ (KX_T / 16u)
+#ifndef KX_JG
+#define KX_JG 2u
+#endif
+#define KX_NS (KX_T * GK_KB / NT) /* scale entries per thread */
+static LDS u8 kx_x[2][KX_T * GK_LS] __attribute__((aligned(16)));
+static LDS float kx_sx[2][KX_T * GK_KB];
 static inline __attribute__((always_inline)) void ie_gemm_kx_body(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u32 rows, u32 nb, const G u32 *list,
                   const G u32 *offs, u32 np, u32 qwn, u32 qsn, u32 xs, u32 ys, u32 xdiv, u32 kind, const G u8 *res, u32 rs) {
   /* nb % GK_KB == 0 (src/hip.c checks): no partial K chunk */
   const u32 e = list ? tokid() : 0u;
-  const u32 p0 = list ? offs[e] : tokid() * GK_T;
-  const u32 p1 = list ? offs[e + 1u] : (p0 + GK_T < np ? p0 + GK_T : np);
+  const u32 p0 = list ? offs[e] : tokid() * KX_T;
+  const u32 p1 = list ? offs[e + 1u] : (p0 + KX_T < np ? p0 + KX_T : np);
   const u32 T = p1 > p0 ? p1 - p0 : 0u;
   const u32 rt = wgid(), t0 = tid(), w = t0 >> 5, l = lane();
   const u32 rbase = rt * GK_R, h = l >> 4, wr = 16u * GK_WI * w;
   if (T == 0u || rbase >= rows) return; /* the whole workgroup */
   const G u32 *qw = qw0 + (unsigned long)e * qwn;
   const G u16 *qs = qs0 + (unsigned long)e * qsn;
-  for (u32 tbase = 0; tbase < T; tbase += GK_T) {
+  for (u32 tbase = 0; tbase < T; tbase += KX_T) {
   /* the pair of token slot tk of this tile: its Q8 row and its output row */
 #define KX_PID(tk_) (list ? list[p0 + (tk_)] : p0 + (tk_))
-  f8 acc[GK_WI][GK_WJ];
+  f8 acc[GK_WI][KX_WJ];
 #pragma unroll
   for (u32 i = 0; i < GK_WI; i++)
 #pragma unroll
-    for (u32 j = 0; j < GK_WJ; j++) acc[i][j] = (f8)(0.0f);
+    for (u32 j = 0; j < KX_WJ; j++) acc[i][j] = (f8)(0.0f);
   /* the addresses of chunk 0 (rows and tokens past the end are clamped:
    * computed, not stored); chunk kb0 adds kb0 * 32 bytes (scales: kb0) */
   const G u8 *wp[GK_WI];
@@ -1906,9 +1916,9 @@ static inline __attribute__((always_inline)) void ie_gemm_kx_body(const G u32 *q
     const u32 r = rbase + wr + 16u * i + (l & 15u);
     hwp[i] = qw + ie_q5k_hw(rows, r < rows ? r : rows - 1u, 0u, nb);
   }
-  const G u8 *xp[GK_T * 8u / NT];
+  const G u8 *xp[KX_T * 8u / NT];
 #pragma unroll
-  for (u32 i = 0; i < GK_T * 8u / NT; i++) {
+  for (u32 i = 0; i < KX_T * 8u / NT; i++) {
     const u32 p = t0 + NT * i, tk = p >> 3, gt = tbase + tk < T ? tbase + tk : T - 1u;
     xp[i] = X + (unsigned long)(KX_PID(gt) / xdiv) * xs + (p & 7u) * 16u;
   }
@@ -1916,17 +1926,22 @@ static inline __attribute__((always_inline)) void ie_gemm_kx_body(const G u32 *q
   const u32 srr = sr < rows ? sr : rows - 1u; /* idle threads: a valid row */
   const G u16 *swp = qs + (unsigned long)srr * nb;
   const G f16 *ddp = (kind == 0u || kind == 8u) ? 0 : (const G f16 *)qs + (unsigned long)rows * nb + (unsigned long)srr * (nb >> 3) * 2u;
-  const u32 sxt = tbase + t0 / GK_KB;
-  const G u8 *sxr = X + (unsigned long)(KX_PID(sxt < T ? sxt : T - 1u) / xdiv) * xs;
-  const G float *sxp = (const G float *)(sxr + 32u * nb) + t0 % GK_KB;
-  const G int *sap = (const G int *)(sxr + 36u * nb) + t0 % GK_KB;
+  const G float *sxp[KX_NS];
+  const G int *sap[KX_NS];
+#pragma unroll
+  for (u32 q = 0; q < KX_NS; q++) {
+    const u32 sxt = tbase + t0 / GK_KB + q * (NT / GK_KB);
+    const G u8 *sxr = X + (unsigned long)(KX_PID(sxt < T ? sxt : T - 1u) / xdiv) * xs;
+    sxp[q] = (const G float *)(sxr + 32u * nb) + t0 % GK_KB;
+    sap[q] = (const G int *)(sxr + 36u * nb) + t0 % GK_KB;
+  }
   u32x4 wa[GK_KB][GK_WI], wn[GK_KB][GK_WI]; /* weights: current chunk, next chunk */
   u32 ha[GK_KB][GK_WI], hn[GK_KB][GK_WI];    /* Q5_K high bits: current, next */
-  u32x4 rx[GK_T * 8u / NT];
+  u32x4 rx[KX_T * 8u / NT];
   u16 rsw[GK_KB];
   f16 rdd[2];
-  float rsx;
-  int rsa; /* asum as loaded: converted at the store, so the fetch does not wait for its loads */
+  float rsx[KX_NS];
+  int rsa[KX_NS]; /* asum as loaded: converted at the store, so the fetch does not wait for its loads */
 #define GK_FETCH_W(dst_, hdst_, kb0_)                                                                           \
   _Pragma("unroll") for (u32 k = 0; k < GK_KB; k++)                                                             \
     _Pragma("unroll") for (u32 i = 0; i < GK_WI; i++) {                                                         \
@@ -1935,11 +1950,10 @@ static inline __attribute__((always_inline)) void ie_gemm_kx_body(const G u32 *q
     }
 #define GK_FETCH_X(kb0_)                                                                                        \
   do {                                                                                                          \
-    _Pragma("unroll") for (u32 i = 0; i < GK_T * 8u / NT; i++) rx[i] = *(const G u32x4 *)(xp[i] + (kb0_) * 32u); \
+    _Pragma("unroll") for (u32 i = 0; i < KX_T * 8u / NT; i++) rx[i] = *(const G u32x4 *)(xp[i] + (kb0_) * 32u); \
     _Pragma("unroll") for (u32 k = 0; k < GK_KB; k++) rsw[k] = swp[(kb0_) + k];                                 \
     if (ddp) rdd[0] = ddp[((kb0_) >> 3) * 2u], rdd[1] = ddp[((kb0_) >> 3) * 2u + 1u]; /* GK_KB divides 8: one super-block */ \
-    rsa = t0 < GK_T * GK_KB ? sap[(kb0_)] : 0;                                                                 \
-    rsx = t0 < GK_T * GK_KB ? sxp[(kb0_)] : 0.0f;                                                               \
+    _Pragma("unroll") for (u32 q = 0; q < KX_NS; q++) rsa[q] = sap[q][(kb0_)], rsx[q] = sxp[q][(kb0_)];          \
   } while (0)
 #if defined(__gfx1100__)
 #define KX_PERM(t_) (((t_) & ~15u) | (((t_) & 1u) << 3) | (((t_) & 15u) >> 1))
@@ -1952,9 +1966,9 @@ static inline __attribute__((always_inline)) void ie_gemm_kx_body(const G u32 *q
 #endif
 #define GK_STORE_X(bf_)                                                                                         \
   do {                                                                                                          \
-    _Pragma("unroll") for (u32 i = 0; i < GK_T * 8u / NT; i++) {                                                \
+    _Pragma("unroll") for (u32 i = 0; i < KX_T * 8u / NT; i++) {                                                \
       const u32 p = t0 + NT * i;                                                                                \
-      *(LDSP u32x4 *)(gk_x[bf_] + (p >> 3) * GK_LS + (p & 7u) * 16u) = rx[i];                                   \
+      *(LDSP u32x4 *)(kx_x[bf_] + (p >> 3) * GK_LS + (p & 7u) * 16u) = rx[i];                                   \
     }                                                                                                           \
     if (t0 < GK_R) {                                                                                            \
       hk4 mh_; const u32 pt_ = KX_PERM(t0);                                                                                                  \
@@ -1971,8 +1985,10 @@ static inline __attribute__((always_inline)) void ie_gemm_kx_body(const G u32 *q
       }                                                                                                         \
       (void)mh_;                                                                                                \
     }                                                                                                           \
-    if (t0 < GK_T * GK_KB) kx_sa[bf_][t0] = (float)rsa * rsx;                                                  \
-    if (t0 < GK_T * GK_KB) gk_sx[bf_][t0] = rsx;                                                                \
+    _Pragma("unroll") for (u32 q = 0; q < KX_NS; q++) {                                                         \
+      kx_sa[bf_][t0 + NT * q] = (float)rsa[q] * rsx[q];                                                         \
+      kx_sx[bf_][t0 + NT * q] = rsx[q];                                                                         \
+    }                                                                                                           \
   } while (0)
   GK_FETCH_W(wa, ha, 0u);
   GK_FETCH_X(0u);
@@ -1986,38 +2002,18 @@ static inline __attribute__((always_inline)) void ie_gemm_kx_body(const G u32 *q
       GK_FETCH_W(wn, hn, kb0 + GK_KB);
       GK_FETCH_X(kb0 + GK_KB);
     }
-    const LDSP u8 *lx = gk_x[bf];
-    const LDSP float *lsw = gk_sw[bf], *lsx = gk_sx[bf];
+    const LDSP u8 *lx = kx_x[bf];
+    const LDSP float *lsw = gk_sw[bf], *lsx = kx_sx[bf];
     const u32 nk = nb - kb0 < GK_KB ? nb - kb0 : GK_KB; /* = GK_KB; the branch keeps the blocks apart for the scheduler */
 #pragma unroll
     for (u32 k = 0; k < GK_KB; k++) {
       if (k >= nk) break;
-      u32x4 b[GK_WJ];
-#pragma unroll
-      for (u32 j = 0; j < GK_WJ; j++) b[j] = *(const LDSP u32x4 *)(lx + (16u * j + (l & 15u)) * GK_LS + k * 32u + IE_KX_BOFF);
-#if defined(__gfx1100__) /* native WMMA: both half-waves hold the whole 16-byte K fragment */
-      u32x4 b1[GK_WJ];
-#pragma unroll
-      for (u32 j = 0; j < GK_WJ; j++) b1[j] = *(const LDSP u32x4 *)(lx + (16u * j + (l & 15u)) * GK_LS + k * 32u + 16u);
-#endif
       const v8i zm = (v8i)(0x4B400000); /* see ie_gemm_q8 */
-      float dx[GK_WJ];
-#pragma unroll
-      for (u32 j = 0; j < GK_WJ; j++) dx[j] = lsx[(16u * j + (l & 15u)) * GK_KB + k];
 #pragma unroll
       for (u32 i = 0; i < GK_WI; i++) { /* one row tile at a time (fewer registers) */
-        v8i c[GK_WJ];
         /* lane half h: weights 16 h .. 16 h + 15 = the low (h = 0) or high nibbles of the 16 bytes */
 #if defined(__gfx1100__)
         const u32x4 n0 = kx_nib(wa[k][i], ha[k][i] & 0xFFFFu, kind, 0u), n1 = kx_nib(wa[k][i], ha[k][i] >> 16, kind, 1u);
-#pragma unroll
-        for (u32 j = 0; j < GK_WJ; j++)
-          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(1, __builtin_bit_cast(ie11_i4, n0), 1,
-                                                            __builtin_bit_cast(ie11_i4, b[j]), zm, 0);
-#pragma unroll
-        for (u32 j = 0; j < GK_WJ; j++)
-          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(1, __builtin_bit_cast(ie11_i4, n1), 1,
-                                                            __builtin_bit_cast(ie11_i4, b1[j]), c[j], 0);
 #else
         u32x4 nb4 = h ? (wa[k][i] >> 4) & 0x0F0F0F0Fu : wa[k][i] & 0x0F0F0F0Fu;
         if (kind == 5u) { /* Q5_K: bit 4 of weights 16 h + 4 c .. + 3 */
@@ -2028,24 +2024,50 @@ static inline __attribute__((always_inline)) void ie_gemm_kx_body(const G u32 *q
           nb4.x = ie_iq4_map(nb4.x), nb4.y = ie_iq4_map(nb4.y), nb4.z = ie_iq4_map(nb4.z), nb4.w = ie_iq4_map(nb4.w);
         }
         const v2i a0 = {(int)nb4.x, (int)nb4.y}, a1 = {(int)nb4.z, (int)nb4.w};
-#pragma unroll
-        for (u32 j = 0; j < GK_WJ; j++) {
-          const v2i b0 = {(int)b[j].x, (int)b[j].y};
-          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0, 1, b0, zm, 0);
-        }
-#pragma unroll
-        for (u32 j = 0; j < GK_WJ; j++) {
-          const v2i b1 = {(int)b[j].z, (int)b[j].w};
-          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1, 1, b1, c[j], 0);
-        }
 #endif
         const f8 sw = *(const LDSP f8 *)(lsw + k * GK_R + wr + 16u * i + 8u * h);
+        const f8 mw = *(const LDSP f8 *)(gk_mw[bf] + k * GK_R + wr + 16u * i + 8u * h);
 #pragma unroll
-        for (u32 j = 0; j < GK_WJ; j++) acc[i][j] += (sw * dx[j]) * (__builtin_bit_cast(f8, c[j]) - 12582912.0f); /* (da d sc) dq */
-        if (kind != 6u && kind != 8u) { /* the min term in f32: - (dmin mn) (da asum) (fp16 overflows for large activations) */
-          const f8 mw = *(const LDSP f8 *)(gk_mw[bf] + k * GK_R + wr + 16u * i + 8u * h);
+        for (u32 jg = 0; jg < KX_WJ; jg += KX_JG) { /* KX_JG token tiles at a time: the unpacked weights are reused, few live registers */
+          u32x4 b[KX_JG];
 #pragma unroll
-          for (u32 j = 0; j < GK_WJ; j++) acc[i][j] += mw * kx_sa[bf][(16u * j + (l & 15u)) * GK_KB + k];
+          for (u32 j = 0; j < KX_JG; j++) b[j] = *(const LDSP u32x4 *)(lx + (16u * (jg + j) + (l & 15u)) * GK_LS + k * 32u + IE_KX_BOFF);
+#if defined(__gfx1100__) /* native WMMA: both half-waves hold the whole 16-byte K fragment */
+          u32x4 b1[KX_JG];
+#pragma unroll
+          for (u32 j = 0; j < KX_JG; j++) b1[j] = *(const LDSP u32x4 *)(lx + (16u * (jg + j) + (l & 15u)) * GK_LS + k * 32u + 16u);
+#endif
+          float dx[KX_JG];
+#pragma unroll
+          for (u32 j = 0; j < KX_JG; j++) dx[j] = lsx[(16u * (jg + j) + (l & 15u)) * GK_KB + k];
+          v8i c[KX_JG];
+#if defined(__gfx1100__)
+#pragma unroll
+          for (u32 j = 0; j < KX_JG; j++)
+            c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(1, __builtin_bit_cast(ie11_i4, n0), 1,
+                                                              __builtin_bit_cast(ie11_i4, b[j]), zm, 0);
+#pragma unroll
+          for (u32 j = 0; j < KX_JG; j++)
+            c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(1, __builtin_bit_cast(ie11_i4, n1), 1,
+                                                              __builtin_bit_cast(ie11_i4, b1[j]), c[j], 0);
+#else
+#pragma unroll
+          for (u32 j = 0; j < KX_JG; j++) {
+            const v2i b0 = {(int)b[j].x, (int)b[j].y};
+            c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a0, 1, b0, zm, 0);
+          }
+#pragma unroll
+          for (u32 j = 0; j < KX_JG; j++) {
+            const v2i b1 = {(int)b[j].z, (int)b[j].w};
+            c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1, 1, b1, c[j], 0);
+          }
+#endif
+#pragma unroll
+          for (u32 j = 0; j < KX_JG; j++) acc[i][jg + j] += (sw * dx[j]) * (__builtin_bit_cast(f8, c[j]) - 12582912.0f); /* (da d sc) dq */
+          if (kind != 6u && kind != 8u) { /* the min term in f32: - (dmin mn) (da asum) (fp16 overflows for large activations) */
+#pragma unroll
+            for (u32 j = 0; j < KX_JG; j++) acc[i][jg + j] += mw * kx_sa[bf][(16u * (jg + j) + (l & 15u)) * GK_KB + k];
+          }
         }
       }
       __builtin_amdgcn_sched_barrier(0); /* keep the blocks apart: the scheduler otherwise overlaps them and spills */
@@ -2061,7 +2083,7 @@ static inline __attribute__((always_inline)) void ie_gemm_kx_body(const G u32 *q
 #pragma unroll
   for (u32 i = 0; i < GK_WI; i++)
 #pragma unroll
-    for (u32 j = 0; j < GK_WJ; j++) {
+    for (u32 j = 0; j < KX_WJ; j++) {
       const u32 t = tbase + 16u * j + (l & 15u);
       if (t >= T) continue;
       const u32 pid = KX_PID(t);

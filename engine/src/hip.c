@@ -4818,7 +4818,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             void *nul = NULL;
             u32 zero = 0u, one = 1u, kind = (u32)o->w->kind;
             void *ga[] = {&w0, &w1, &A, &B, &rows, &nb, &nul, &nul, &T, &zero, &zero, &xs, &ys, &one, &kind, &R, &rs};
-            launch_t(b, K_GEMM_KX, (rows + 127u) / 128u, (T + 63u) / 64u, ga);
+            launch_t(b, K_GEMM_KX, (rows + 127u) / 128u, (T + 127u) / 128u, ga);
           } else {
             for (u32 t0 = 0; t0 < T; t0 += 8u) {
               u32 TT = T - t0 < 8u ? T - t0 : 8u;
@@ -5243,7 +5243,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           u32 zero = 0u, one = 1u, kind = (u32)o->w->kind, xs = g->bufs[o->a].stride, ys = g->bufs[o->b].stride,
               rs = o->res >= 0 ? g->bufs[o->res].stride : 0u;
           void *args[] = {&w0, &w1, &A, &B, &rows, &nb, &nul, &nul, &T, &zero, &zero, &xs, &ys, &one, &kind, &R, &rs};
-          if (gx_wmma(b, T, nb, kind) && !getenv("IE_GEMM_KX_NOD")) launch_t(b, K_GEMM_KX, (rows + 127u) / 128u, (T + 63u) / 64u, args);
+          if (gx_wmma(b, T, nb, kind) && !getenv("IE_GEMM_KX_NOD")) launch_t(b, K_GEMM_KX, (rows + 127u) / 128u, (T + 127u) / 128u, args);
           else {
             if (nb > 128u) {
               /* gexp_t's staging is bounded to 128 blocks. Native Qwen
