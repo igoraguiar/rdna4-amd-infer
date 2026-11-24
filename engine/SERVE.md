@@ -2,6 +2,12 @@
 
 `ie-serve` turns the engine into an HTTP server. Chat front ends (for example Open WebUI) can connect to it directly.
 
+Browser clients can access the API from any origin (`Access-Control-Allow-Origin: *`).
+`OPTIONS` preflight requests allow GET/POST and the requested header names, including
+`Authorization`, JSON content types, and custom SDK headers. JSON responses, errors,
+and streaming SSE responses all carry the origin header. API keys use the Bearer
+authorization header; cookie-based credentialed CORS is not enabled.
+
 ## Terms
 
 - **OpenAI-compatible API**: the paths and JSON format are the same as OpenAI's `/v1/chat/completions`.

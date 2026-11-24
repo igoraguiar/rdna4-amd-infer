@@ -13,6 +13,7 @@
  * does not accept amdgpu_flat_work_group_size in C). */
 #include "../core/ie_core.h"
 #include "../core/ie_ext.h"
+#include "ie_wmma_gfx11.inc"
 
 #define G __attribute__((address_space(1))) /* global memory */
 #define LDS __attribute__((address_space(3), loader_uninitialized))
@@ -174,7 +175,7 @@ static inline void barrier(void) {
  * flight (barrier() waits for them and invalidates the L0 cache). For
  * kernels whose threads do not exchange data through global memory. */
 static inline void lbarrier(void) {
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_WAIT_LDS ::: "memory");
   __builtin_amdgcn_s_barrier();
   __asm__ volatile("" ::: "memory");
 }
@@ -3606,7 +3607,7 @@ static inline void al_final(f32x4 a0, f32x4 a1, float L2, G float *ox, G u8 *oqx
   /* lane l holds the columns 4 l .. 4 l + 3 and 128 + 4 l ..; the Q8 blocks need lane j = column 32 b + j */
   *(LDSP f32x4 *)(ob + 4u * l) = a0 / L2;
   *(LDSP f32x4 *)(ob + 128u + 4u * l) = a1 / L2;
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_WAIT_LDS ::: "memory");
 #pragma unroll
   for (u32 i = 0; i < 8u; i++) {
     float o = ob[32u * i + l];
@@ -3614,7 +3615,7 @@ static inline void al_final(f32x4 a0, f32x4 a1, float L2, G float *ox, G u8 *oqx
     if (ox) ox[32u * i + l] = o;
     if (oqx) quant_wave(o, blk0 + i, oqx, nbq);
   }
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_WAIT_LDS ::: "memory");
 }
 #ifdef IE_KV_Q8
 /* 8 int8 (the words w0, w1) times the fp16 scale s as an fp16 hi plane and an fp16 lo plane (hi + lo = the exact
@@ -3839,7 +3840,7 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
   }
   mx = __builtin_fmaxf(mx, I2F(xrow_i(F2I(mx)))); /* the 16 keys of the tile */
   if (hl == 0u) al_red[0][16u * w + rl] = mx;
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory"); /* all the Q reads of this wave are done */
+  __asm__ volatile(IE_WAIT_LDS ::: "memory"); /* all the Q reads of this wave are done */
   lbarrier();
   float M = al_red[0][rl];
 #pragma unroll
@@ -3867,7 +3868,7 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
     *(LDSP h8 *)(pp + rl * AL_PS + 16u * w + 8u * hl) = ph8;
     *(LDSP h8 *)(pp + 16u * AL_PS + rl * AL_PS + 16u * w + 8u * hl) = pl8;
   }
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_WAIT_LDS ::: "memory");
   lbarrier();
   float L = al_red[1][rl];
 #pragma unroll
@@ -3896,7 +3897,7 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
               sc[(16u * hl + e) * AL_SS + rl] = v0[e];
               sc[(16u * hl + 8u + e) * AL_SS + rl] = v1[e];
             }
-            __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+            __asm__ volatile(IE_WAIT_LDS ::: "memory");
             const h8 b0 = *(const LDSP h8 *)(sc + rl * AL_SS + 8u * hl);
             const h8 b1 = *(const LDSP h8 *)(sc + (16u + rl) * AL_SS + 8u * hl);
             v8f t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, b0, a0in);
@@ -3906,7 +3907,7 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
 #pragma unroll
             for (u32 v = 0; v < 8u; v++)
               if ((16u * pg + 8u * hl + v) / grp == jj) acc[0][v] = t0[v], acc[1][v] = t1[v];
-            __asm__ volatile("s_wait_dscnt 0x0" ::: "memory"); /* the reads before the next pass's writes */
+            __asm__ volatile(IE_WAIT_LDS ::: "memory"); /* the reads before the next pass's writes */
           }
           continue;
         }
@@ -3929,7 +3930,7 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
           scl[(16u * hl + e) * AL_SS + rl] = (f16)(x - (float)hv);
         }
 #endif
-        __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+        __asm__ volatile(IE_WAIT_LDS ::: "memory");
         const h8 b0 = *(const LDSP h8 *)(sc + rl * AL_SS + 8u * hl);
         const h8 b1 = *(const LDSP h8 *)(sc + (16u + rl) * AL_SS + 8u * hl);
         const h8 ah = *(const LDSP h8 *)(pp + rl * AL_PS + 16u * kt + 8u * hl);
@@ -3944,7 +3945,7 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
         acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, c0l, acc[0]);
         acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, c1l, acc[1]);
 #endif
-        __asm__ volatile("s_wait_dscnt 0x0" ::: "memory"); /* the reads before the next tile's writes */
+        __asm__ volatile(IE_WAIT_LDS ::: "memory"); /* the reads before the next tile's writes */
       }
   }
   /* the split's partial results: o rows 8 hl + v (pair 16 pg + 8 hl + v), columns 32 w + 16 dt + rl */
@@ -5208,7 +5209,7 @@ static inline __attribute__((always_inline)) void attn_fa_body(const G float *q,
         pr[rl] = (f16)p0;
         pr[16u + rl] = (f16)p1;
       }
-      __asm__ volatile("s_wait_dscnt 0x0" ::: "memory"); /* this wave's P stores before its loads */
+      __asm__ volatile(IE_WAIT_LDS ::: "memory"); /* this wave's P stores before its loads */
       h8 pa[2];
       for (u32 kk = 0; kk < 2u; kk++) pa[kk] = *(const LDSP h8 *)(fa_p[w] + rl * FA_VS + 16u * kk + 8u * hl);
 #pragma unroll

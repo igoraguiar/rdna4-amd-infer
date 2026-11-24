@@ -129,7 +129,7 @@ static inline __attribute__((always_inline)) void al_q8_pv_step(u32x4 vrk, f16 v
     sc[(16u * hl + 8u + e) * AL_SS + rl] = vh1[e];
   }
   if (hl == 0u) al_q8_vs[w][rl] = (float)vsck * inv_w;
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_WAIT_LDS ::: "memory");
   const h8 b0 = *(const LDSP h8 *)(sc + rl * AL_SS + 8u * hl);
   const h8 b1 = *(const LDSP h8 *)(sc + (16u + rl) * AL_SS + 8u * hl);
   const h8 ah = *(const LDSP h8 *)(pp + rl * AL_PS + 16u * kt + 8u * hl);
@@ -154,7 +154,7 @@ static inline __attribute__((always_inline)) void al_q8_pv_step(u32x4 vrk, f16 v
     (*acc0)[v] = __builtin_fmaf(t0[v], w_sc, (*acc0)[v]);
     (*acc1)[v] = __builtin_fmaf(t1[v], w_sc, (*acc1)[v]);
   }
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_WAIT_LDS ::: "memory");
 }
 
 static inline __attribute__((always_inline)) void al_q8_pv_tile(const G kvt *vc, u32x4 vrk, f16 vsck,

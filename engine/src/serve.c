@@ -189,6 +189,8 @@ static int QN, BUSY, IS_READY;
 static unsigned long NEXT_RID;
 
 /* ---- socket helpers ---- */
+/* Shared by JSON, errors, preflight, and both SSE header paths. */
+#define HTTP_CORS "Access-Control-Allow-Origin: *\r\n"
 static int send_all(int fd, const char *p, size_t n) {
   while (n) {
     ssize_t k = send(fd, p, n, MSG_NOSIGNAL);
@@ -212,13 +214,16 @@ static const char *status_text(int code) {
   default: return "Error";
   }
 }
-static void http_reply(int fd, int code, const char *ctype, const char *body, size_t n) {
+static void http_reply_extra(int fd, int code, const char *ctype, const char *body, size_t n, const char *extra) {
   sbuf h = {0};
-  sb_printf(&h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", code, status_text(code),
-            ctype, n);
+  sb_printf(&h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+            HTTP_CORS "%sConnection: close\r\n\r\n", code, status_text(code), ctype, n, extra ? extra : "");
   send_all(fd, h.p, h.n);
   if (n) send_all(fd, body, n);
   sb_free(&h);
+}
+static void http_reply(int fd, int code, const char *ctype, const char *body, size_t n) {
+  http_reply_extra(fd, code, ctype, body, n, NULL);
 }
 static void http_error(int fd, int code, const char *type, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
 static void http_error(int fd, int code, const char *type, const char *fmt, ...) {
@@ -951,7 +956,8 @@ static void run_job(job *j) {
     j->gp.n_imgs = (uint32_t)j->n_img_urls;
   }
   if (j->stream) {
-    const char *h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    const char *h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                    HTTP_CORS "Connection: close\r\n\r\n";
     if (pace_first_fast()) {
       sbuf b = {0};
       sb_puts(&b, h);
@@ -1355,6 +1361,7 @@ typedef struct {
   int has_len, chunked, expect100, agent;
   size_t len;
   char auth[512];
+  char cors_headers[4096]; /* validated header names requested by a browser preflight */
 } request;
 
 /* Read the head and the body. 0: ok; otherwise the HTTP code to send. */
@@ -1389,6 +1396,18 @@ static int read_request(int fd, request *r) {
     else if (kn == 17 && !strncasecmp(line, "Transfer-Encoding", 17) && vn >= 7 && !strncasecmp(v, "chunked", 7)) r->chunked = 1;
     else if (kn == 6 && !strncasecmp(line, "Expect", 6) && vn >= 12 && !strncasecmp(v, "100-continue", 12)) r->expect100 = 1;
     else if (kn == 13 && !strncasecmp(line, "Authorization", 13)) snprintf(r->auth, sizeof r->auth, "%.*s", (int)vn, v);
+    else if (kn == sizeof("Access-Control-Request-Headers") - 1 && !strncasecmp(line, "Access-Control-Request-Headers", kn)) {
+      if (vn >= sizeof r->cors_headers) { free(buf); return 413; }
+      /* Reflect only header-name tokens and separators, never raw control
+       * characters or arbitrary response-header text. */
+      for (size_t i = 0; i < vn; i++) {
+        const unsigned char c = (unsigned char)v[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              (c && strchr("!#$%&'*+-.^_`|~ ,\t", c)))) { free(buf); return 400; }
+      }
+      memcpy(r->cors_headers, v, vn);
+      r->cors_headers[vn] = 0;
+    }
     else if (kn == 10 && !strncasecmp(line, "User-Agent", 10)) {
       if (vn >= 9 && !strncasecmp(v, "opencode/", 9)) r->agent = AGENT_OPENCODE;
       else if (vn >= 4 && !strncasecmp(v, "omp/", 4)) r->agent = AGENT_OMP;
@@ -1700,7 +1719,13 @@ static void *conn_main(void *arg) {
   const int is_v1 = !strncmp(r.path, "/v1/", 4);
   const char *p = is_v1 ? r.path + 3 : r.path; /* "/models" etc. */
   if (!strcmp(r.method, "OPTIONS")) {
-    http_reply(fd, 204, "text/plain", "", 0);
+    sbuf h = {0};
+    sb_printf(&h, "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                 "Access-Control-Allow-Headers: %s\r\nAccess-Control-Max-Age: 600\r\n"
+                 "Vary: Access-Control-Request-Headers\r\n",
+                 r.cors_headers[0] ? r.cors_headers : "Authorization, Content-Type");
+    http_reply_extra(fd, 204, "text/plain", "", 0, h.p);
+    sb_free(&h);
   } else if (!strcmp(p, "/health")) {
     const char *b = "{\"status\":\"ok\"}";
     http_reply(fd, 200, "application/json", b, strlen(b));

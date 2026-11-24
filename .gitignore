@@ -1,5 +1,6 @@
 build/
 engine/build/
+engine/build-gfx1100/
 models/
 cache/
 logs/

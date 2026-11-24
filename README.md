@@ -150,6 +150,40 @@ Inkling-2-Mini (`OpenUncensored/Inkling-2-Mini-Uncensored`) supports native mult
 
 ## <img src="docs/icons/terminal.svg" width="20" height="20" align="absmiddle" alt=""/> Quick Start (Windows & Linux)
 
+### RX 7900 XTX / RDNA3 (`gfx1100`, Linux)
+
+A proof-of-concept RDNA3 port is available for **Qwen3.8-27B UD-Q4_K_XL**. It uses native gfx1100 INT8/FP16/BF16 WMMA with explicit fragment-layout conversions, RDNA3 LDS waits, and a native-layout BF16-pair path for Gated DeltaNet. Build artifacts are isolated from the RDNA4 modules:
+
+```bash
+make -C engine -j2 gfx1100 ROCM_PATH=/opt/rocm/core
+sh engine/serve-gfx1100.sh /path/to/Qwen3.8-27B-UD-Q4_K_XL.gguf
+```
+
+With no model argument, the launcher uses the cached Unsloth revision `4af51b3542f775b0a8e4b310bfb3f17e01c306c9` of this GGUF. `MODEL_GGUF` can override that default; standard Hugging Face cache-location variables are honored.
+
+The API listens at `http://127.0.0.1:8090/v1`. The starting profile is **8K context, 128-token prefill chunks, FP16 KV, and plain decoding**. Pass normal server options after the model path, for example `--ctx 16384 --port 8091`. The launcher keeps Q5_K native and embeddings in VRAM; the file's single Q3_K tensor expands losslessly to the internal Q6_K layout. The cached GGUF is never modified. `IE_API_KEY` is supported.
+
+Validation (Python with NumPy, GPU access required):
+
+```bash
+make -C engine -j2 gfx1100-check
+python3 engine/tools/check_gfx1100.py --benchmark --model /path/to/MODEL.gguf
+```
+
+The checks cover native and adapted WMMA, BF16-pair accumulation, CPU/GPU logits with matching FP32 KV, hybrid recurrent attention, 5120-wide native Q5_K projections, and prefill chunks of 1/8/32/128 tokens. With `--model`, they launch and stop a temporary server; `--benchmark` adds sustained code generation, longer prefill, and prefix-cache checks. Results and logs are saved in `engine/build-gfx1100/`.
+
+Initial local RX 7900 XTX measurements for this exact GGUF and profile (greedy, thinking disabled, desktop active):
+
+| Check | Result |
+|---|---:|
+| Sustained code decode, 256 tokens | 39.5 tok/s |
+| 1,716-token prompt, 3 tokens already cached | 118 tok/s, 14.47 s prefill |
+| Repeated prompt, 1,715 tokens cached | 51 ms prefill |
+
+Arithmetic, exact-text generation, short prompts, and retrieval from the longer prompt passed. These are smoke tests and initial performance measurements, not a model-quality evaluation or a peak-performance claim.
+
+Answer quality is basic and has not been evaluated systematically; this is a starting point for hardware-specific tuning and correctness work. The optional RDNA4 Inkling/Saluki modules, persistent megakernels, and vision path are excluded. Larger contexts and speculative decoding are not part of the initial validated profile. `make -C engine gfx1100-q8` additionally builds a quantized-KV module for further experiments.
+
 ### Windows (No System ROCm Install)
 Needs Git Bash, MinGW `gcc`/`g++`, Python 3.12, and user-space ROCm wheels in `.rocm-venv`:
 ```bash

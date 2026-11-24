@@ -62,7 +62,7 @@ static inline void al128_msum(const G float *ph, u32 n, float *M2o, float *L2o, 
 static inline void al128_final(f32x4 a0, float L2, G float *ox, G u8 *oqx, const G float *gxh, u32 blk0, u32 nbq, LDSP float *ob) {
   const u32 l = lane();
   *(LDSP f32x4 *)(ob + 4u * l) = a0 / L2;
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_WAIT_LDS ::: "memory");
 #pragma unroll
   for (u32 i = 0; i < 4u; i++) {
     float o = ob[32u * i + l];
@@ -70,7 +70,7 @@ static inline void al128_final(f32x4 a0, float L2, G float *ox, G u8 *oqx, const
     ox[32u * i + l] = o;
     if (oqx) quant_wave(o, blk0 + i, oqx, nbq);
   }
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_WAIT_LDS ::: "memory");
 }
 
 /* the V slice of the wave for tile kt: key rl, columns 16 w + 8 hl .. + 7 */
@@ -293,7 +293,7 @@ static inline __attribute__((always_inline)) void al128_body(const G float *q, c
   }
   mx = __builtin_fmaxf(mx, I2F(xrow_i(F2I(mx))));
   if (hl == 0u) al128_red[0][16u * w + rl] = mx;
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_WAIT_LDS ::: "memory");
   lbarrier();
   float M = al128_red[0][rl];
 #pragma unroll
@@ -318,7 +318,7 @@ static inline __attribute__((always_inline)) void al128_body(const G float *q, c
     *(LDSP h8 *)(pp + rl * AL_PS + 16u * w + 8u * hl) = ph8;
     *(LDSP h8 *)(pp + 16u * AL_PS + rl * AL_PS + 16u * w + 8u * hl) = pl8;
   }
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_WAIT_LDS ::: "memory");
   lbarrier();
   float L = al128_red[1][rl];
 #pragma unroll
@@ -343,29 +343,29 @@ static inline __attribute__((always_inline)) void al128_body(const G float *q, c
             al128_vrow(vc, al128_trow(tr, jj, (u32)key, pos), n_kv, kh, w, hl, &vh, &vl);
 #pragma unroll
             for (u32 e = 0; e < 8u; e++) sc[(8u * hl + e) * AL_SS + rl] = vh[e];
-            __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+            __asm__ volatile(IE_WAIT_LDS ::: "memory");
             const h8 b0 = *(const LDSP h8 *)(sc + rl * AL_SS + 8u * hl);
-            __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+            __asm__ volatile(IE_WAIT_LDS ::: "memory");
             v8f t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, b0, ain);
             t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(al, b0, t0);
 #if defined(IE_KV_QUANT)
 #pragma unroll
             for (u32 e = 0; e < 8u; e++) sc[(8u * hl + e) * AL_SS + rl] = vl[e];
-            __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+            __asm__ volatile(IE_WAIT_LDS ::: "memory");
             const h8 c0l = *(const LDSP h8 *)(sc + rl * AL_SS + 8u * hl);
             t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, c0l, t0);
 #endif
 #pragma unroll
             for (u32 v = 0; v < 8u; v++)
               if ((16u * pg + 8u * hl + v) / grp == jj) acc[v] = t0[v];
-            __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+            __asm__ volatile(IE_WAIT_LDS ::: "memory");
           }
           continue;
         }
 #if !defined(IE_KV_QUANT)
 #pragma unroll
         for (u32 e = 0; e < 8u; e++) sc[(8u * hl + e) * AL_SS + rl] = vr[kt][e];
-        __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+        __asm__ volatile(IE_WAIT_LDS ::: "memory");
         const h8 b0 = *(const LDSP h8 *)(sc + rl * AL_SS + 8u * hl);
         acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, b0, acc);
         acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(al, b0, acc);
@@ -387,18 +387,18 @@ static inline __attribute__((always_inline)) void al128_body(const G float *q, c
         /* the hi plane, then the lo plane, through the same scratch */
 #pragma unroll
         for (u32 e = 0; e < 8u; e++) sc[(8u * hl + e) * AL_SS + rl] = vh[e];
-        __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+        __asm__ volatile(IE_WAIT_LDS ::: "memory");
         const h8 b0 = *(const LDSP h8 *)(sc + rl * AL_SS + 8u * hl);
-        __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+        __asm__ volatile(IE_WAIT_LDS ::: "memory");
 #pragma unroll
         for (u32 e = 0; e < 8u; e++) sc[(8u * hl + e) * AL_SS + rl] = vl[e];
         acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, b0, acc);
         acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(al, b0, acc);
-        __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+        __asm__ volatile(IE_WAIT_LDS ::: "memory");
         const h8 c0l = *(const LDSP h8 *)(sc + rl * AL_SS + 8u * hl);
         acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, c0l, acc);
 #endif
-        __asm__ volatile("s_wait_dscnt 0x0" ::: "memory"); /* the reads before the next tile's writes */
+        __asm__ volatile(IE_WAIT_LDS ::: "memory"); /* the reads before the next tile's writes */
       }
   }
   /* the split's partial results: o rows 8 hl + v (pair 16 pg + 8 hl + v), column 16 w + rl */

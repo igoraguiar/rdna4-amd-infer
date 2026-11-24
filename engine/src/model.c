@@ -1,6 +1,7 @@
 /* model.c -- load Llama / Qwen2 from GGUF, repack Q4_0 into the verified GPU
  * layout, build the op list of one decode step. */
 #include "model.h"
+#include "q3k.h"
 
 #include <math.h>
 #include <string.h>
@@ -127,6 +128,16 @@ static void dequant_raw(uint32_t type, const uint8_t *p, const char *name, uint6
         memcpy(&h, blk, 2);
         uint32_t j = (uint32_t)(e % 32), q = j < 16 ? (blk[2 + j] & 15u) : (blk[2 + j - 16] >> 4);
         out[i] = ie_f16_to_f32(h) * (float)(int)(int8_t)ie_kv_byte(q);
+      }
+      break;
+    case GGML_Q3_K:
+      for (uint64_t i = 0; i < n; i++) {
+        const uint64_t e = first + i;
+        const uint8_t *blk = p + (e / 256u) * 110u;
+        uint16_t h;
+        memcpy(&h, blk + 108, 2);
+        out[i] = ie_f16_to_f32(h) * ie_q3k_scale(blk, (unsigned)(e % 256u) / 16u)
+                 * ie_q3k_quant(blk, (unsigned)(e % 256u));
       }
       break;
     case GGML_Q6_K: {
@@ -577,6 +588,17 @@ static void load_mat_src(mat *w, uint32_t ttype, const uint8_t *data, const char
     repack_q8(w, q8);
     free(row), free(q8);
     *bytes += (uint64_t)rows * w->nb * 34;
+  } else if (ttype == GGML_Q3_K && kq) {
+    /* Preserve every Q3_K weight exactly, reusing Q6_K's signed per-16
+     * scales. No requantization or changes to the source GGUF. */
+    w->kind = MAT_Q6K;
+    w->nb = cols / 32;
+    const size_t blocks = (size_t)rows * (cols / 256u);
+    uint8_t *q6 = ie_alloc(blocks * 210u);
+    for (size_t i = 0; i < blocks; i++) ie_q3k_to_q6k(data + i * 110u, q6 + i * 210u);
+    repack_q6k(w, q6);
+    free(q6);
+    *bytes += blocks * 210u;
   } else if (ttype == GGML_Q6_K && kq && !getenv("IE_Q6K_AS_Q8")) {
     w->kind = MAT_Q6K;
     w->nb = cols / 32;

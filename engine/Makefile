@@ -16,9 +16,10 @@ GPU_ARCH   ?= gfx1201
 GPU_CFLAGS = -x c -std=c11 -Wall -Wextra --target=amdgcn-amd-amdhsa -mcpu=$(GPU_ARCH) -nogpulib -O3
 
 B = build
+ROCM_PATH ?= /opt/rocm/core
 ENGINE_SRC = src/common.c src/gguf.c src/model.c src/plan.c src/cpu.c src/hip.c src/gen.c prof/sm_profiler.c
 SRC = $(ENGINE_SRC) src/main.c
-HDR = src/common.h src/gguf.h src/model.h src/backend.h src/gen.h core/ie_core.h core/ie_ext.h src/iq3s_grid.h $(B)/ie_mk_gen.h prof/sm_profiler.h
+HDR = src/common.h src/gguf.h src/model.h src/backend.h src/gen.h src/q3k.h core/ie_core.h core/ie_ext.h src/iq3s_grid.h $(B)/ie_mk_gen.h prof/sm_profiler.h
 CFLAGS += -I$(B)
 
 all: $(B)/ie-run $(B)/ie-serve $(B)/smp_demo $(B)/smp_demo.hsaco $(B)/ie_kernels.hsaco $(B)/ie_kernels_q8.hsaco $(B)/ie_kernels_q4.hsaco $(B)/ie_inkling_kernels.hsaco $(B)/ie_saluki_kernels.hsaco $(B)/ie_vision_kernels.hsaco $(B)/ie_mk.hsaco $(B)/ie_mk_mtp.hsaco $(B)/ie_mk_flint.hsaco $(B)/ie_mk_flintl.hsaco $(B)/ie_mk_inkling.hsaco $(B)/ie_mk_inkling_ver.hsaco
@@ -75,6 +76,18 @@ $(B)/ie_kernels_q8.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) core/ie_co
 	$(GPU_CC) $(GPU_CFLAGS) -DIE_KV_Q8 -I$(B) -S -emit-llvm -o $@.tmp $<
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
+
+# FP32 KV reference module for CPU/GPU numerical comparisons.
+$(B)/ie_kernels_f32.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) core/ie_core.h | $(B)
+	$(GPU_CC) $(GPU_CFLAGS) -DIE_KV_F32 -I$(B) -S -emit-llvm -o $@.tmp $<
+	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
+	rm -f $@.tmp
+
+$(B)/ie_kernels_f32.o: $(B)/ie_kernels_f32.ll
+	$(GPU_CC) -nogpulib --target=amdgcn-amd-amdhsa -mcpu=$(GPU_ARCH) -O3 -c -o $@ $<
+
+$(B)/ie_kernels_f32.hsaco: $(B)/ie_kernels_f32.o
+	$(GPU_LD) -shared -o $@ $<
 
 $(B)/ie_kernels_q4.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) core/ie_core.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -DIE_KV_Q4 -I$(B) -S -emit-llvm -o $@.tmp $<
@@ -209,6 +222,36 @@ clean:
 	rm -rf $(B) tools/__pycache__
 
 .PHONY: all test proofs clean tokcheck tokcheck-flint
+
+# Standalone RDNA3 correctness gate; does not build the gfx12 inference kernels.
+$(B)/wmma_gfx1100_check: tools/wmma_gfx1100_check.c | $(B)
+	$(CC) $(CFLAGS) -o $@ $< -ldl -lm
+
+$(B)/wmma_gfx1100.o: tools/wmma_gfx1100_kernel.c kernels/ie_wmma_gfx11.inc | $(B)
+	$(GPU_CC) -x c -std=c11 --target=amdgcn-amd-amdhsa -mcpu=gfx1100 -nogpulib -O3 -c -o $@ $<
+
+$(B)/wmma_gfx1100.hsaco: $(B)/wmma_gfx1100.o
+	$(GPU_LD) -shared -o $@ $<
+
+gfx1100-check-build: $(B)/wmma_gfx1100_check $(B)/wmma_gfx1100.hsaco
+
+.PHONY: gfx1100-check-build
+
+# Keep RDNA3 code objects apart from the RDNA4 modules. Only the shared
+# engine is built: the optional Inkling/Saluki gfx12 modules are excluded.
+gfx1100:
+	$(MAKE) B=build-gfx1100 GPU_ARCH=gfx1100 GPU_CC=$(ROCM_PATH)/bin/amdclang GPU_LD=$(ROCM_PATH)/lib/llvm/bin/ld.lld build-gfx1100/ie-run build-gfx1100/ie-serve build-gfx1100/ie_kernels.hsaco
+
+gfx1100-q8: gfx1100
+	$(MAKE) B=build-gfx1100 GPU_ARCH=gfx1100 GPU_CC=$(ROCM_PATH)/bin/amdclang GPU_LD=$(ROCM_PATH)/lib/llvm/bin/ld.lld build-gfx1100/ie_kernels_q8.hsaco
+
+.PHONY: gfx1100 gfx1100-q8
+
+gfx1100-check: gfx1100
+	$(MAKE) B=build-gfx1100 GPU_ARCH=gfx1100 GPU_CC=$(ROCM_PATH)/bin/amdclang GPU_LD=$(ROCM_PATH)/lib/llvm/bin/ld.lld build-gfx1100/ie_kernels_f32.hsaco gfx1100-check-build
+	$(PYTHON) tools/check_gfx1100.py
+
+.PHONY: gfx1100-check
 
 # prof/: the per-wave event profiler (sm_profiler.h, after leepoly/sm-profiler)
 # and its demo: build/smp_demo build/smp_demo.hsaco -> demo_trace.json

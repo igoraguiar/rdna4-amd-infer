@@ -5228,8 +5228,18 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           void *args[] = {&w0, &w1, &A, &B, &rows, &nb, &nul, &nul, &T, &zero, &zero, &xs, &ys, &one, &kind, &R, &rs};
           if (gx_wmma(b, T, nb, kind) && !getenv("IE_GEMM_KX_NOD")) launch_t(b, K_GEMM_KX, (rows + 127u) / 128u, (T + 63u) / 64u, args);
           else {
-            if (nb > 128u) ie_die("Q5_K / IQ4_XS GEMV of several tokens: %u blocks per row (at most 128)", nb);
-            launch(b, K_GEXP_T, (rows + 63u) / 64u, args); /* GXT_RB rows per workgroup */
+            if (nb > 128u) {
+              /* gexp_t's staging is bounded to 128 blocks. Native Qwen
+               * Q5_K projections have 160 (and FFN down has 544): short
+               * prompts/verify tails must use the unbounded scalar GEMV
+               * when WMMA is below its threshold or explicitly disabled. */
+              for (u32 t = 0; t < T; t++) {
+                void *at = (uint8_t *)A + (size_t)t * xs, *bt = (uint8_t *)B + (size_t)t * ys;
+                void *rt = R ? (uint8_t *)R + (size_t)t * rs : NULL;
+                void *one_args[] = {&w0, &w1, &at, &bt, &rows, &nb, &bias, &rt, &NW, &NY, &NQ, &eps, &b->gm_count};
+                launch(b, o->kind == OP_GEMV_Q5K ? K_GEMV_Q5K : K_GEMV_IQ4XS, gemv_groups(rows), one_args);
+              }
+            } else launch(b, K_GEXP_T, (rows + 63u) / 64u, args); /* GXT_RB rows per workgroup */
           }
           break;
         }

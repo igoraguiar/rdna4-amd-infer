@@ -12,6 +12,7 @@
 #include "../core/ie_ext.h"
 #include "../src/backend.h"
 #include "../src/common.h"
+#include "../src/q3k.h"
 
 static uint64_t rs = 0x9E3779B97F4A7C15ull;
 static uint32_t rnd(void) {
@@ -59,6 +60,30 @@ static double w_iq4xs(const uint8_t *b, int j) {
   return (double)ie_f16_to_f32(h) * (ls - 32) * kv[l < 16 ? q & 15 : q >> 4];
 }
 
+/* Independent ggml Q3_K reference: unpack the packed scales through four
+ * 32-bit words, rather than using the loader's per-scale bit extraction. */
+static double w_q3k(const uint8_t *b, int j) {
+  uint32_t aux[4]; uint16_t h;
+  memcpy(aux, b + 96, 12); memcpy(&h, b + 108, 2);
+  const uint32_t tmp = aux[2], lo = 0x0f0f0f0fu, hi = 0x03030303u;
+  aux[2] = ((aux[0] >> 4) & lo) | (((tmp >> 4) & hi) << 4);
+  aux[3] = ((aux[1] >> 4) & lo) | (((tmp >> 6) & hi) << 4);
+  aux[0] = (aux[0] & lo) | ((tmp & hi) << 4);
+  aux[1] = (aux[1] & lo) | (((tmp >> 2) & hi) << 4);
+  const int sc = ((const uint8_t *)aux)[j / 16] - 32;
+  const int group = j / 32, q = ((b[32 + (j / 128) * 32 + j % 32] >> (2 * (group % 4))) & 3)
+                                           - ((b[j % 32] & (1 << group)) ? 0 : 4);
+  return (double)ie_f16_to_f32(h) * sc * q;
+}
+
+static double w_q6k(const uint8_t *b, unsigned j) {
+  uint16_t h; memcpy(&h, b + 208, 2);
+  const unsigned half = j / 128, group = (j / 32) % 4, lane = j % 32;
+  const unsigned lo = (b[half * 64 + (group % 2) * 32 + lane] >> (4 * (group / 2))) & 15;
+  const unsigned hi = (b[128 + half * 32 + lane] >> (2 * group)) & 3;
+  return (double)ie_f16_to_f32(h) * (int8_t)b[192 + j / 16] * ((int)(lo | (hi << 4)) - 32);
+}
+
 int main(void) {
   int fails = 0;
   for (uint32_t x = 0; x < 16; x++)
@@ -73,8 +98,10 @@ int main(void) {
   printf("ext_test: ie_spread4, ie_iq4_map (table and GPU form, 65536 inputs): %s\n", fails ? "FAIL" : "pass");
 
   const uint32_t shapes[][2] = {{1, 256}, {7, 256}, {9, 2048}, {13, 4352}, {3, 8192}};
-  const uint32_t types[2] = {GGML_Q5_K, GGML_IQ4_XS}, bsz[2] = {176, 136};
-  for (int ti = 0; ti < 2; ti++) {
+  const uint32_t types[3] = {GGML_Q5_K, GGML_IQ4_XS, GGML_Q3_K}, bsz[3] = {176, 136, 110};
+  const int kinds[3] = {MAT_Q5K, MAT_IQ4XS, MAT_Q6K};
+  const char *names[3] = {"Q5_K", "IQ4_XS", "Q3_K (lossless Q6_K)"};
+  for (int ti = 0; ti < 3; ti++) {
     int tf = 0;
     double worst = 0;
     for (unsigned s = 0; s < sizeof shapes / sizeof shapes[0]; s++) {
@@ -83,25 +110,36 @@ int main(void) {
       for (size_t i = 0; i < (size_t)rows * ns * bsz[ti]; i++) src[i] = (uint8_t)rnd();
       for (uint32_t i = 0; i < rows * ns; i++) { /* small finite d (and dmin) */
         const uint16_t d = ie_f32_to_f16(0.0005f + 0.001f * (float)(rnd() % 100) / 100.0f);
-        memcpy(src + (size_t)i * bsz[ti], &d, 2);
+        memcpy(src + (size_t)i * bsz[ti] + (ti == 2 ? 108 : 0), &d, 2);
         if (ti == 0) memcpy(src + (size_t)i * bsz[ti] + 2, &d, 2);
       }
       mat w;
+      if (ti == 2) {
+        uint8_t expanded[210];
+        for (uint32_t i = 0; i < rows * ns; i++) {
+          const uint8_t *block = src + (size_t)i * bsz[ti];
+          ie_q3k_to_q6k(block, expanded);
+          for (unsigned e = 0; e < 256; e++)
+            if (w_q6k(expanded, e) != w_q3k(block, (int)e)) tf++;
+        }
+      }
       model_mat_from_gguf(&w, types[ti], src, rows, cols);
-      if (w.kind != (ti == 0 ? MAT_Q5K : MAT_IQ4XS)) tf++;
+      if (w.kind != kinds[ti]) tf++;
       float *x = malloc(cols * 4), *y = malloc(rows * 4);
       for (uint32_t i = 0; i < cols; i++) x[i] = frnd() * (i % 7 == 0 ? 3.0f : 1.0f);
       uint8_t *xq = malloc(q8_bytes(nb));
       cpu_quant_q8(x, xq, nb);
       if (ti == 0) cpu_gemv_q5k(&w, xq, y);
-      else cpu_gemv_iq4xs(&w, xq, y);
+      else if (ti == 1) cpu_gemv_iq4xs(&w, xq, y);
+      else cpu_gemv_q6k(&w, xq, y);
       const int8_t *qa = (const int8_t *)xq;
       const float *da = (const float *)(xq + 32u * nb);
       for (uint32_t r = 0; r < rows; r++) {
         double ref = 0, mag = 0;
         for (uint32_t j = 0; j < cols; j++) {
           const uint8_t *blk = src + ((size_t)r * ns + j / 256) * bsz[ti];
-          const double t = (ti == 0 ? w_q5k(blk, (int)(j % 256)) : w_iq4xs(blk, (int)(j % 256))) * qa[j] * da[j / 32];
+          const double weight = ti == 0 ? w_q5k(blk, (int)(j % 256)) : ti == 1 ? w_iq4xs(blk, (int)(j % 256)) : w_q3k(blk, (int)(j % 256));
+          const double t = weight * qa[j] * da[j / 32];
           ref += t, mag += fabs(t);
         }
         const double err = fabs(ref - y[r]) / (mag > 0 ? mag : 1);
@@ -110,7 +148,7 @@ int main(void) {
       }
       free(src), free(x), free(y), free(xq), free(w.qw), free(w.qs);
     }
-    printf("ext_test: %s GEMV, %u shapes, max rel err (vs sum |terms|) %.2e, %s\n", ti == 0 ? "Q5_K" : "IQ4_XS",
+    printf("ext_test: %s GEMV, %u shapes, max rel err (vs sum |terms|) %.2e, %s\n", names[ti],
            (unsigned)(sizeof shapes / sizeof shapes[0]), worst, tf ? "FAIL" : "pass");
     fails += tf;
   }

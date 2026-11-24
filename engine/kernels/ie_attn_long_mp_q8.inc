@@ -48,10 +48,10 @@ static inline __attribute__((always_inline)) void mp_q8_vprep(u32x4 vrk, f16 vsc
     }
     al_q8_vs[w][rl] = (float)vsck * inv_w;
   }
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_WAIT_LDS ::: "memory");
   *b0_out = *(const LDSP h8 *)(sc + rl * AL_SS + 8u * hl);
   *vs_out = *(const LDSP v8f *)(&al_q8_vs[w][8u * hl]);
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_WAIT_LDS ::: "memory");
   if (hl == 1u) {
 #pragma unroll
     for (u32 e = 0; e < 8u; e++) {
@@ -59,9 +59,9 @@ static inline __attribute__((always_inline)) void mp_q8_vprep(u32x4 vrk, f16 vsc
       sc[(8u + e) * AL_SS + rl] = vh1[e];
     }
   }
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_WAIT_LDS ::: "memory");
   *b1_out = *(const LDSP h8 *)(sc + rl * AL_SS + 8u * hl);
-  __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+  __asm__ volatile(IE_WAIT_LDS ::: "memory");
 }
 
 static inline __attribute__((always_inline)) void mp_q8_pv_accum(h8 b0, h8 b1, v8f vs, float w_sc, const LDSP f16 *pp,
@@ -175,7 +175,7 @@ MP_KERNEL(const G float *q, const G kvt *kc, const G kvt *vc, G float *part, G f
           const LDSP f16 *qh = (const LDSP f16 *)mp_lds, *ql = qh + 16u * AL_QS;
           s_pg[pg] = al_q8_kqt_blocks(kq, ksc4, qh, ql, hl, rl);
         }
-        __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+        __asm__ volatile(IE_WAIT_LDS ::: "memory");
         lbarrier();
       }
     }
@@ -210,7 +210,7 @@ MP_KERNEL(const G float *q, const G kvt *kc, const G kvt *vc, G float *part, G f
             s_pg[pg] = al_q8_kqt_blocks(tkq, tksc4, qh, ql, hl, rl);
           }
         }
-        __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+        __asm__ volatile(IE_WAIT_LDS ::: "memory");
         lbarrier();
       }
     }
@@ -299,7 +299,7 @@ MP_KERNEL(const G float *q, const G kvt *kc, const G kvt *vc, G float *part, G f
             mp_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, 0xffu,
                            &acc[pg][0], &acc[pg][1]);
         }
-        __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+        __asm__ volatile(IE_WAIT_LDS ::: "memory");
         vr_cur = vr_nxt;
         vsc_cur = vsc_nxt;
       }
@@ -338,7 +338,7 @@ MP_KERNEL(const G float *q, const G kvt *kc, const G kvt *vc, G float *part, G f
                                &acc[pg][0], &acc[pg][1]);
               }
             }
-            __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+            __asm__ volatile(IE_WAIT_LDS ::: "memory");
           }
         } else {
           h8 b0, b1;
@@ -351,7 +351,7 @@ MP_KERNEL(const G float *q, const G kvt *kc, const G kvt *vc, G float *part, G f
               mp_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, 0xffu,
                              &acc[pg][0], &acc[pg][1]);
           }
-          __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+          __asm__ volatile(IE_WAIT_LDS ::: "memory");
         }
         vr_cur = vr_nxt;
         vsc_cur = vsc_nxt;
