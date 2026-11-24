@@ -19,3 +19,9 @@ needs hip.c's 64-token grid changed.
 tiles at a time (the unpacked weights are reused across all 8; JG=4 spilled 193 VGPRs, JG=2 and 1: 0
 spills). src/hip.c grids use (T + 127) / 128. Cold 3,104-token prefill: chunk 512 ~940 -> ~990 tok/s,
 chunk 128 ~800 -> ~830. `make gfx1100-check` passes. Not verified: real-model greedy output, gfx12 build.
+
+### Re-profile and ablations after KX_T=128 (chunk 512, 2,049 synthetic tokens, ms of ops)
+Q5_K / IQ4_XS: baseline ~203-206 / ~111-113 (run-to-run noise ~±5). No min term 193 / 114; no
+unpack (mask/shift/spread replaced by raw bytes) 203 / 107; no scale math 178 / 103; all three removed
+149 / 86. Note: build ablations by deleting build-gfx1100/ie_kernels.{ll,o,hsaco} and calling the
+sub-make with GPU_CFLAGS=...; `make gfx1100 GPU_CFLAGS=...` alone does not rebuild the .ll.
