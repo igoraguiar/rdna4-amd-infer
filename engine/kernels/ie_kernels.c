@@ -1798,6 +1798,17 @@ KERNEL ie_gemm_q4kr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y
 #undef GK_STORE_X
 }
 
+/* One 16-byte weight fragment of ie_gemm_kx: the low (sh = 0) or high nibbles, hb = the 16 high bits (Q5_K). */
+static inline __attribute__((always_inline)) u32x4 kx_nib(u32x4 w, u32 hb, u32 kind, u32 sh) {
+  u32x4 n = sh ? (w >> 4) & 0x0F0F0F0Fu : w & 0x0F0F0F0Fu;
+  if (kind == 5u) {
+    n.x |= ie_spread4(hb) << 4u, n.y |= ie_spread4(hb >> 4u) << 4u;
+    n.z |= ie_spread4(hb >> 8u) << 4u, n.w |= ie_spread4(hb >> 12u) << 4u;
+  } else if (kind == 6u || kind == 8u) {
+    n.x = ie_iq4_map(n.x), n.y = ie_iq4_map(n.y), n.z = ie_iq4_map(n.z), n.w = ie_iq4_map(n.w);
+  }
+  return n;
+}
 static LDS float kx_sa[2][GK_T * GK_KB] __attribute__((aligned(32))); /* ie_gemm_kx: da asum per (token, block) */
 /* ie_gemm_q4kr for MAT_Q4K (kind 3), MAT_Q5K (5: the high bit added to the
  * nibble bytes) and MAT_IQ4XS (6: the nibbles mapped to the int8 table, the
@@ -1877,6 +1888,15 @@ KERNEL ie_gemm_kx(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u3
     rsa = t0 < GK_T * GK_KB ? sap[(kb0_)] : 0;                                                                 \
     rsx = t0 < GK_T * GK_KB ? sxp[(kb0_)] : 0.0f;                                                               \
   } while (0)
+#if defined(__gfx1100__)
+#define KX_PERM(t_) (((t_) & ~15u) | (((t_) & 1u) << 3) | (((t_) & 15u) >> 1))
+#define KX_ROW(v_) (2u * (v_) + h)
+#define IE_KX_BOFF 0u
+#else
+#define KX_PERM(t_) (t_)
+#define KX_ROW(v_) (8u * h + (v_))
+#define IE_KX_BOFF (16u * h)
+#endif
 #define GK_STORE_X(bf_)                                                                                         \
   do {                                                                                                          \
     _Pragma("unroll") for (u32 i = 0; i < GK_T * 8u / NT; i++) {                                                \
@@ -1884,16 +1904,16 @@ KERNEL ie_gemm_kx(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u3
       *(LDSP u32x4 *)(gk_x[bf_] + (p >> 3) * GK_LS + (p & 7u) * 16u) = rx[i];                                   \
     }                                                                                                           \
     if (t0 < GK_R) {                                                                                            \
-      hk4 mh_;                                                                                                  \
+      hk4 mh_; const u32 pt_ = KX_PERM(t0);                                                                                                  \
       _Pragma("unroll") for (u32 k = 0; k < GK_KB; k++) {                                                       \
         if (kind == 0u || kind == 8u) {                                                                         \
           const float df = (float)__builtin_bit_cast(f16, rsw[k]);                                              \
-          gk_sw[bf_][k * GK_R + t0] = df;                                                                       \
-          gk_mw[bf_][k * GK_R + t0] = kind == 0u ? -8.0f * df : 0.0f;                                           \
+          gk_sw[bf_][k * GK_R + pt_] = df;                                                                       \
+          gk_mw[bf_][k * GK_R + pt_] = kind == 0u ? -8.0f * df : 0.0f;                                           \
         } else {                                                                                                \
-          gk_sw[bf_][k * GK_R + t0] = kind == 6u ? (float)rdd[0] * (float)((int)(rsw[k] & 63u) - 32)           \
+          gk_sw[bf_][k * GK_R + pt_] = kind == 6u ? (float)rdd[0] * (float)((int)(rsw[k] & 63u) - 32)           \
                                                  : (float)rdd[0] * (float)(rsw[k] & 63u);                       \
-          gk_mw[bf_][k * GK_R + t0] = kind == 6u ? 0.0f : -((float)rdd[1] * (float)(rsw[k] >> 8));             \
+          gk_mw[bf_][k * GK_R + pt_] = kind == 6u ? 0.0f : -((float)rdd[1] * (float)(rsw[k] >> 8));             \
         }                                                                                                       \
       }                                                                                                         \
       (void)mh_;                                                                                                \
@@ -1921,7 +1941,12 @@ KERNEL ie_gemm_kx(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u3
       if (k >= nk) break;
       u32x4 b[GK_WJ];
 #pragma unroll
-      for (u32 j = 0; j < GK_WJ; j++) b[j] = *(const LDSP u32x4 *)(lx + (16u * j + (l & 15u)) * GK_LS + k * 32u + 16u * h);
+      for (u32 j = 0; j < GK_WJ; j++) b[j] = *(const LDSP u32x4 *)(lx + (16u * j + (l & 15u)) * GK_LS + k * 32u + IE_KX_BOFF);
+#if defined(__gfx1100__) /* native WMMA: both half-waves hold the whole 16-byte K fragment */
+      u32x4 b1[GK_WJ];
+#pragma unroll
+      for (u32 j = 0; j < GK_WJ; j++) b1[j] = *(const LDSP u32x4 *)(lx + (16u * j + (l & 15u)) * GK_LS + k * 32u + 16u);
+#endif
       const v8i zm = (v8i)(0x4B400000); /* see ie_gemm_q8 */
       float dx[GK_WJ];
 #pragma unroll
@@ -1930,6 +1955,17 @@ KERNEL ie_gemm_kx(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u3
       for (u32 i = 0; i < GK_WI; i++) { /* one row tile at a time (fewer registers) */
         v8i c[GK_WJ];
         /* lane half h: weights 16 h .. 16 h + 15 = the low (h = 0) or high nibbles of the 16 bytes */
+#if defined(__gfx1100__)
+        const u32x4 n0 = kx_nib(wa[k][i], ha[k][i] & 0xFFFFu, kind, 0u), n1 = kx_nib(wa[k][i], ha[k][i] >> 16, kind, 1u);
+#pragma unroll
+        for (u32 j = 0; j < GK_WJ; j++)
+          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(1, __builtin_bit_cast(ie11_i4, n0), 1,
+                                                            __builtin_bit_cast(ie11_i4, b[j]), zm, 0);
+#pragma unroll
+        for (u32 j = 0; j < GK_WJ; j++)
+          c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(1, __builtin_bit_cast(ie11_i4, n1), 1,
+                                                            __builtin_bit_cast(ie11_i4, b1[j]), c[j], 0);
+#else
         u32x4 nb4 = h ? (wa[k][i] >> 4) & 0x0F0F0F0Fu : wa[k][i] & 0x0F0F0F0Fu;
         if (kind == 5u) { /* Q5_K: bit 4 of weights 16 h + 4 c .. + 3 */
           const u32 hb = ha[k][i] >> (16u * h);
@@ -1949,6 +1985,7 @@ KERNEL ie_gemm_kx(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u3
           const v2i b1 = {(int)b[j].z, (int)b[j].w};
           c[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(1, a1, 1, b1, c[j], 0);
         }
+#endif
         const f8 sw = *(const LDSP f8 *)(lsw + k * GK_R + wr + 16u * i + 8u * h);
 #pragma unroll
         for (u32 j = 0; j < GK_WJ; j++) acc[i][j] += (sw * dx[j]) * (__builtin_bit_cast(f8, c[j]) - 12582912.0f); /* (da d sc) dq */
@@ -1978,13 +2015,16 @@ KERNEL ie_gemm_kx(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u3
       G float *yr = (G float *)(Y + (unsigned long)pid * ys);
       const G float *rr = res ? (const G float *)(res + (unsigned long)pid * rs) : 0;
       for (u32 v = 0; v < 8u; v++) {
-        const u32 r = rbase + wr + 16u * i + 8u * h + v;
+        const u32 r = rbase + wr + 16u * i + KX_ROW(v);
         if (r < rows) yr[r] = epilogue(acc[i][j][v], r, 0, rr);
       }
     }
   barrier(); /* the next token tile reuses the LDS buffers */
   }
 #undef KX_PID
+#undef KX_PERM
+#undef KX_ROW
+#undef IE_KX_BOFF
 #undef GK_FETCH_W
 #undef GK_FETCH_X
 #undef GK_STORE_X
