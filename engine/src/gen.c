@@ -2369,6 +2369,7 @@ static const float *img_row_at(const gen_img *imgs, uint32_t n_imgs, uint32_t di
   return NULL;
 }
 
+extern void gpu_vis_sync(void) __attribute__((weak)); /* IE_SPEED_LOG; null without the HIP backend */
 /* The prompt tokens toks[start .. end) at their positions, in chunks (GPU),
  * as prefill does but from any start: the MTP h input for start (row 0 of
  * mtp_h) is already set. When need_last == 0 (intermediate checkpoint spans)
@@ -2385,6 +2386,11 @@ static uint32_t prefill_range(backend *b, const graph *g, const uint32_t *toks, 
   mtp = mtp && g->mtp_h >= 0; /* a DFlash drafter alone: no MTP head to keep current */
   b->all_logits = 0;
   if (b->kv_io && end > start) b->kv_io(b, 0, end, 0, NULL); /* pre-map up to end in 1 idle VMM batch */
+  /* IE_SPEED_LOG=S: a "prefill: done/total tokens, N tok/s" line on stderr every S seconds (S may be fractional) */
+  static double speed_s = -1.0;
+  if (speed_s < 0.0) speed_s = getenv("IE_SPEED_LOG") ? atof(getenv("IE_SPEED_LOG")) : 0.0;
+  const double sp_t0 = speed_s > 0.0 ? now_ms() : 0.0;
+  double sp_last = sp_t0;
   for (uint32_t p0 = start; p0 < end; p0 += T) {
     T = next_chunk_len(end - p0, chunk);
     const int is_last = need_last && p0 + T >= end;
@@ -2408,6 +2414,14 @@ static uint32_t prefill_range(backend *b, const graph *g, const uint32_t *toks, 
       b->copy_rows(b, g->mtp_h, 0, g->h_out, T - 1, 1);
     }
     b->ext_rows = NULL;
+    if (speed_s > 0.0) {
+      if (gpu_vis_sync) gpu_vis_sync(); /* the chunks are queued asynchronously: wait, or the time would only be the queueing */
+      const double now = now_ms();
+      if (now - sp_last >= speed_s * 1e3 && p0 + T < end) {
+        sp_last = now;
+        fprintf(stderr, "prefill: %u/%u tokens, %.0f tok/s\n", p0 + T - start, end - start, (p0 + T - start) / ((now - sp_t0) / 1e3));
+      }
+    }
   }
   free(erows);
   free(a);

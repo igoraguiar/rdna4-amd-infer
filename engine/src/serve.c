@@ -137,6 +137,8 @@ typedef struct job {
   chat_img *img_urls; /* image URLs pointing into req */
   uint32_t *img_slot; /* placeholder token index of each image in prompt before expansion */
   size_t n_img_urls;
+  double spd_t0, spd_last; /* IE_SPEED_LOG: the first and the last decode speed line of the job (mono_s; 0: none yet) */
+  uint32_t spd_n_last;     /* tokens at the last speed line */
   uint32_t req_max_tok; /* explicit max_tokens / max_completion_tokens from request (0: unlimited) */
   char id[48];
   long created;
@@ -843,6 +845,19 @@ static void flush_text(job *j, int final) {
 }
 static int on_tokens(void *ctx, const uint32_t *t, uint32_t n) {
   job *j = ctx;
+  { /* IE_SPEED_LOG=S: a "decode: N tokens, X tok/s (Y recent)" line every S seconds */
+    static double speed_s = -1.0;
+    if (speed_s < 0.0) speed_s = getenv("IE_SPEED_LOG") ? atof(getenv("IE_SPEED_LOG")) : 0.0;
+    if (speed_s > 0.0) {
+      const double now = mono_s();
+      if (j->spd_t0 == 0.0) j->spd_t0 = j->spd_last = now, j->spd_n_last = j->n_tok;
+      else if (now - j->spd_last >= speed_s) {
+        fprintf(stderr, "[%lu] decode: %u tokens, %.1f tok/s (%.1f over the last %.1f s)\n", j->rid, j->n_tok - 0u,
+                (j->n_tok - 1u) / (now - j->spd_t0), (j->n_tok - j->spd_n_last) / (now - j->spd_last), now - j->spd_last);
+        j->spd_last = now, j->spd_n_last = j->n_tok;
+      }
+    }
+  }
   const int pace = PACE && j->stream;
   double t0 = 0, gap = 0;
   if (pace) { /* this step's tokens go out evenly over about the time a step takes */
@@ -1081,8 +1096,9 @@ static void run_job(job *j) {
   const double gs = st.gen_ms / 1e3;
   static const char *const ckn[] = {" with the last prompt", " with the last answer", " from where a prompt changed", " from a checkpoint",
                                     " from the disk cache", " from where a prompt is likely to change", " from an agent prefix"};
-  fprintf(stderr, "[%lu] prompt %u tokens (%u cached%s, %.0f ms; %u in common, %u checkpoints), output %u tokens in %.2f s (%.1f tokens/s)", j->rid, st.n_prompt,
-          st.cached, st.cache_hit >= 0 && st.cache_hit <= GEN_CK_PREFIX ? ckn[st.cache_hit] : "", st.prefill_ms, st.common, st.n_ck, n_gen, gs,
+  const double pp_s = st.prefill_ms / 1e3, pp_n = (double)(st.n_prompt - st.cached);
+  fprintf(stderr, "[%lu] prompt %u tokens (%u cached%s, %.0f ms, %.0f tokens/s; %u in common, %u checkpoints), output %u tokens in %.2f s (%.1f tokens/s)", j->rid, st.n_prompt,
+          st.cached, st.cache_hit >= 0 && st.cache_hit <= GEN_CK_PREFIX ? ckn[st.cache_hit] : "", st.prefill_ms, pp_s > 0 ? pp_n / pp_s : 0.0, st.common, st.n_ck, n_gen, gs,
           gs > 0 ? n_gen / gs : 0.0);
   if (st.steps) fprintf(stderr, ", mtp %.2f tokens per step", (double)st.n_out / st.steps);
   if (st.dry_hits) fprintf(stderr, ", loop penalty on %u candidates", st.dry_hits);
