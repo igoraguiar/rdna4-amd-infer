@@ -172,13 +172,17 @@ python3 engine/tools/check_gfx1100.py --benchmark --model /path/to/MODEL.gguf
 
 The checks cover native and adapted WMMA, BF16-pair accumulation, CPU/GPU logits with matching FP32 KV, hybrid recurrent attention, 5120-wide native Q5_K projections, and prefill chunks of 1/8/32/128 tokens. With `--model`, they launch and stop a temporary server; `--benchmark` adds sustained code generation, longer prefill, and prefix-cache checks. Results and logs are saved in `engine/build-gfx1100/`.
 
-Initial local RX 7900 XTX measurements for this exact GGUF and profile (greedy, thinking disabled, desktop active):
+Local RX 7900 XTX measurements for this exact GGUF (greedy, thinking disabled, desktop active). Prefill is a cold 3,104-token prompt through `ie-serve`, including tokenizing and one decoded token; decode is plain unless noted.
 
 | Check | Result |
 |---|---:|
-| Sustained code decode, 256 tokens | 39.5 tok/s |
-| 1,716-token prompt, 3 tokens already cached | 118 tok/s, 14.47 s prefill |
+| Plain decode | 40.3 tok/s |
+| Decode with `--draft 5 --chunk 512` (MTP head), mean of 12 chat prompts | 95.8 tok/s |
+| Prefill, 128-token chunks (launcher default) | ~800 tok/s (was ~315) |
+| Prefill, `--chunk 512` | ~940 tok/s (was ~366) |
 | Repeated prompt, 1,715 tokens cached | 51 ms prefill |
+
+Prefill roughly 2.6x faster comes from native gfx11 WMMA accumulator layout in the Q4_K/Q5_K/Q6_K/Q8/IQ4_XS prompt kernels (no per-WMMA gfx12 layout shuffles) and Q5_K batching. Speculative decoding is off by default: with `--draft 5`, greedy output differs from plain decoding on 5 of 12 test prompts (plain decoding at chunk 512 vs chunk 1 already differs on 4 of 12), so its fidelity is not settled. Try `sh engine/serve-gfx1100.sh --draft 5 --chunk 512`. The decode and cached-prompt rows predate the prefill work and were not re-measured in this pass.
 
 Arithmetic, exact-text generation, short prompts, and retrieval from the longer prompt passed. These are smoke tests and initial performance measurements, not a model-quality evaluation or a peak-performance claim.
 
