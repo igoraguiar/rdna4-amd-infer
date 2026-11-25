@@ -25,3 +25,9 @@ Q5_K / IQ4_XS: baseline ~203-206 / ~111-113 (run-to-run noise ~±5). No min term
 unpack (mask/shift/spread replaced by raw bytes) 203 / 107; no scale math 178 / 103; all three removed
 149 / 86. Note: build ablations by deleting build-gfx1100/ie_kernels.{ll,o,hsaco} and calling the
 sub-make with GPU_CFLAGS=...; `make gfx1100 GPU_CFLAGS=...` alone does not rebuild the .ll.
+
+### Scale math, attempt 1 (reverted): zero WMMA accumulator + v_cvt_f32_i32
+The gfx1100 asm fills the 0x4B400000 accumulator (8 VGPRs) with v_dual_mov for each j tile and k. Using a
+zero accumulator (held in registers, 0 spills) and `__builtin_convertvector(c, f8)` instead of the bias
+trick removed the fills but is slower: chunk 512 ~990 -> ~930 tok/s. v_cvt_f32_i32 apparently does not
+dual-issue (VOPD) like the sub it replaces. Per element and K block the epilogue is sub, mul, fma, fma (4 VALU).
