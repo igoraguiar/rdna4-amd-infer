@@ -311,7 +311,10 @@ KERNEL ie_gdn_wy_wmma(const G float *qk, const G float *vv, const G float *bg, G
  *    so S0, Delta, and Delta_tilde never stage to LDS.
  *    If nw != NULL, fuses ie_gnorm (RMSNorm(o) * nw * SiLU(z)) + quant_wave Q8_0,
  *    skipping global FP32 writes when out == NULL (dead_b). If nw == NULL, writes
- *    raw pre-gnorm O to out (compatible with IE_GDN_CHECK=1). */
+ *    raw pre-gnorm O to out (compatible with IE_GDN_CHECK=1).
+ *    split (1, 2 or 4; grid nv * split): the value columns are independent, so workgroup (h, cq) owns the columns
+ *    (128 / split) cq .. + 128 / split - 1, with waves 0 .. 8 / split - 1 computing and the others only helping to stage
+ *    (more workgroups than heads fill more compute units; no fused gnorm then: nw must be NULL). */
 typedef union {
   struct {
     __bf16 wh[GC][136];
@@ -334,21 +337,25 @@ static LDS float gw_sq_G[GC];
 KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float *W, const G float *Mb,
                              const G float *Gc, const G float *in, const G float *nw, G float *out, G u8 *oq,
                              u32 cd, float eps, u32 is, u32 os, u32 qs,
-                             G float *S, u32 c, u32 ns, u32 pos, u32 T, u32 nk, u32 nv) {
-  const u32 h = wgid();
+                             G float *S, u32 c, u32 ns, u32 pos, u32 T, u32 nk, u32 nv, u32 split) {
+  if (split < 1u) split = 1u;
+  const u32 h = wgid() / split, cq = wgid() % split;
   if (h >= nv || T == 0u) return;
+  if (split > 1u) nw = (const G float *)0;
   const u32 kh = h % nk, th = tid(), w = th >> 5, l = lane(), hl = l >> 4, rl = l & 15u;
-  const u32 col = 16u * w + rl;
+  const int act = w < 8u / split; /* this wave computes (wave-uniform) */
+  const u32 col = (128u / split) * cq + 16u * w + rl;
   const unsigned long slot = (unsigned long)nv * 16384u;
   const unsigned long wrs = (unsigned long)nv * 128u, qrs = (unsigned long)nk * 256u;
   const G float *Sp = S + (unsigned long)c * slot + (unsigned long)h * 16384u;
 
   gw_f8 st[8];
+  if (act)
 #pragma unroll
-  for (u32 kd = 0; kd < 8u; kd++)
+    for (u32 kd = 0; kd < 8u; kd++)
 #pragma unroll
-    for (u32 e = 0; e < 8u; e++)
-      st[kd][e] = pos ? Sp[(16u * kd + 8u * hl + e) * 128u + col] : 0.0f;
+      for (u32 e = 0; e < 8u; e++)
+        st[kd][e] = pos ? Sp[(16u * kd + 8u * hl + e) * 128u + col] : 0.0f;
 
   float nw_q[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   if (nw) {
@@ -398,12 +405,17 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
 #pragma unroll
       for (u32 v = 0; v < 8u; v++) {
         const u32 rt = 16u * mt + 8u * hl + v;
-        u_reg[mt][v] = rt < n ? U[(unsigned long)(t0 + rt) * wrs + h * 128u + col] : 0.0f;
+        u_reg[mt][v] = act && rt < n ? U[(unsigned long)(t0 + rt) * wrs + h * 128u + col] : 0.0f;
       }
 
     lbarrier();
 
+    gw_f8 d_reg[2], o_acc[2];
+    gw_bf8 dh[2], dl[2];
+    const float Gn = gw_sq_G[n - 1u], eg = __builtin_expf(Gn);
+    d_reg[0] = d_reg[1] = o_acc[0] = o_acc[1] = (gw_f8)(0.0f);
     /* W * S0 and Q * S0 directly from st[kd] registers */
+    if (act) {
     gw_f8 ws[2] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
                    {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
     gw_f8 qs_acc[2] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
@@ -431,8 +443,6 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
     }
 
     /* Delta = U - W * S0 (already in B-operand layout for M * Delta!) */
-    gw_f8 d_reg[2], o_acc[2];
-    gw_bf8 dh[2], dl[2];
 #pragma unroll
     for (u32 mt = 0; mt < 2u; mt++) {
 #pragma unroll
@@ -461,7 +471,6 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
     }
 
     /* Rescale Delta_tilde = diag(gamma_n / gamma) * Delta in registers */
-    const float Gn = gw_sq_G[n - 1u], eg = __builtin_expf(Gn);
 #pragma unroll
     for (u32 kt = 0; kt < 2u; kt++) {
       gw_f8 d_sc;
@@ -471,6 +480,7 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
         d_sc[v] = rt < n ? (__builtin_expf(Gn - gw_sq_G[rt]) * d_reg[kt][v]) : 0.0f;
       }
       gw_split_f8(d_sc, &dh[kt], &dl[kt]);
+    }
     }
 
     lbarrier(); /* W reads complete before K^T stages into gw_sq_u1.kt */
@@ -501,6 +511,7 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
     lbarrier();
 
     /* S_new = gamma_n * S0 + K^T * Delta_tilde (accumulates directly into st[kd]) */
+    if (act)
 #pragma unroll
     for (u32 kd = 0; kd < 8u; kd++) {
       st[kd] *= eg;
@@ -517,7 +528,7 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
     }
 
     if (!nw) {
-      if (out) {
+      if (out && act) {
 #pragma unroll
         for (u32 mt = 0; mt < 2u; mt++)
 #pragma unroll
@@ -565,11 +576,12 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
   }
 
   G float *Sw = S + (unsigned long)((c + T - 1u) % ns) * slot + (unsigned long)h * 16384u;
+  if (act)
 #pragma unroll
-  for (u32 kd = 0; kd < 8u; kd++)
+    for (u32 kd = 0; kd < 8u; kd++)
 #pragma unroll
-    for (u32 e = 0; e < 8u; e++)
-      Sw[(16u * kd + 8u * hl + e) * 128u + col] = st[kd][e];
+      for (u32 e = 0; e < 8u; e++)
+        Sw[(16u * kd + 8u * hl + e) * 128u + col] = st[kd][e];
 }
 
 #endif /* !IE_MEGA */

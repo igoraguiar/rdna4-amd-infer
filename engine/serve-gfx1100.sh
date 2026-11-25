@@ -22,6 +22,8 @@ export IE_EMBED_HOST=${IE_EMBED_HOST:-0}
 export IE_GEMM_MIN=${IE_GEMM_MIN:-17}
 # These optional modules and persistent-kernel presets target gfx12.
 export IE_SALUKI_KERNELS=0 IE_INKLING_KERNELS=0 IE_MK=0
+# ie_gdn_seq_wmma_gnorm on 2 workgroups per value head (96 CUs, 48 heads): -5 ms per 512-token chunk, bit-identical.
+export IE_GDN_SPLIT=${IE_GDN_SPLIT:-2}
 if [ ! -f "$model_path" ]; then
   echo "missing GGUF: $model_path" >&2
   exit 1

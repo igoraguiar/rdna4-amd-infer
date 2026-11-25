@@ -5981,15 +5981,19 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
               launch(b, K_GDN_WY_WMMA, nv * ((T + 31u) / 32u), p2);
             }
             const int saluki_gdn_seq = b->k[K_SALUKI_GDN_SEQ_WMMA_GNORM] && !mk.rec && nk == 16u && nv == 48u && cd == 10240u;
-            if (gchk != 1) {
+            /* IE_GDN_SPLIT=2|4: ie_gdn_seq_wmma_gnorm with nv * split workgroups (value columns split), then ie_gnorm (not fused) */
+            static u32 gsplit = 0xFFFFFFFFu;
+            if (gsplit == 0xFFFFFFFFu) gsplit = getenv("IE_GDN_SPLIT") ? (u32)atoi(getenv("IE_GDN_SPLIT")) : 1u;
+            u32 gs = (gsplit == 2u || gsplit == 4u) && !saluki_gdn_seq ? gsplit : 1u;
+            if (gchk != 1 && gs == 1u) {
               void *Bout = (o->dead_b && Q && deadb_on()) ? NULL : B;
-              void *p3[] = {&b->cq_qk, &b->cq_u, &b->cq_w, &b->cq_m, &b->cq_g, &A, &nw, &Bout, &Q, &cd, &eps, &is, &os, &qs, &st, &slot, &ns, &pos, &T, &nk, &nv};
+              void *p3[] = {&b->cq_qk, &b->cq_u, &b->cq_w, &b->cq_m, &b->cq_g, &A, &nw, &Bout, &Q, &cd, &eps, &is, &os, &qs, &st, &slot, &ns, &pos, &T, &nk, &nv, &gs};
               launch(b, saluki_gdn_seq ? K_SALUKI_GDN_SEQ_WMMA_GNORM : K_GDN_SEQ_WMMA_GNORM, nv, p3);
               break;
             }
             void *nw0 = NULL, *oq0 = NULL;
-            void *p3[] = {&b->cq_qk, &b->cq_u, &b->cq_w, &b->cq_m, &b->cq_g, &A, &nw0, &B, &oq0, &cd, &eps, &is, &os, &qs, &st, &slot, &ns, &pos, &T, &nk, &nv};
-            launch(b, saluki_gdn_seq ? K_SALUKI_GDN_SEQ_WMMA_GNORM : K_GDN_SEQ_WMMA_GNORM, nv, p3);
+            void *p3[] = {&b->cq_qk, &b->cq_u, &b->cq_w, &b->cq_m, &b->cq_g, &A, &nw0, &B, &oq0, &cd, &eps, &is, &os, &qs, &st, &slot, &ns, &pos, &T, &nk, &nv, &gs};
+            launch(b, saluki_gdn_seq ? K_SALUKI_GDN_SEQ_WMMA_GNORM : K_GDN_SEQ_WMMA_GNORM, nv * gs, p3);
             rw = 1u;
           } else {
             void *p1[] = {&A, &ring, &cw, &dtb, &sa, &pos, &cd, &nk, &nv, &eps, &is, &b->cq_qk, &b->cq_v, &b->cq_bg};
