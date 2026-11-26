@@ -17,7 +17,8 @@ import numpy as np
 
 ENGINE = Path(__file__).resolve().parents[1]
 BUILD = ENGINE / "build-gfx1100"
-ENV = {**os.environ, "LD_LIBRARY_PATH": os.environ.get("ROCM_PATH", "/opt/rocm/core") + "/lib",
+ROCM = os.environ.get("ROCM_PATH") or ("/opt/rocm/core" if os.access("/opt/rocm/core/bin/amdclang", os.X_OK) else "/opt/rocm")
+ENV = {**os.environ, "LD_LIBRARY_PATH": ROCM + "/lib",
        "IE_Q5K_NATIVE": "1", "IE_SALUKI_KERNELS": "0", "IE_INKLING_KERNELS": "0", "IE_MK": "0",
        "IE_GEMM_MIN": "2",
        "PYTHONDONTWRITEBYTECODE": "1"}

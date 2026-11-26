@@ -14,7 +14,9 @@ case ${1:-} in
   *) model_path=$1; shift ;;
 esac
 engine_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-: "${ROCM_PATH:=/opt/rocm/core}"
+if [ -z "${ROCM_PATH:-}" ]; then # /opt/rocm/core (ROCm 10 split layout) when it holds amdclang, else /opt/rocm
+  if [ -x /opt/rocm/core/bin/amdclang ]; then ROCM_PATH=/opt/rocm/core; else ROCM_PATH=/opt/rocm; fi
+fi
 export LD_LIBRARY_PATH="$ROCM_PATH/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # Qwen's legacy Q5_K->Q8 default wastes memory and requantizes this model.
 export IE_Q5K_NATIVE=${IE_Q5K_NATIVE:-1}

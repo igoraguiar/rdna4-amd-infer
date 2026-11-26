@@ -16,7 +16,8 @@ GPU_ARCH   ?= gfx1201
 GPU_CFLAGS = -x c -std=c11 -Wall -Wextra --target=amdgcn-amd-amdhsa -mcpu=$(GPU_ARCH) -nogpulib -O3
 
 B = build
-ROCM_PATH ?= /opt/rocm/core
+# ROCm root: /opt/rocm/core (ROCm 10 split layout) when it holds amdclang, else /opt/rocm (classic layout)
+ROCM_PATH ?= $(or $(patsubst %/bin/amdclang,%,$(firstword $(wildcard /opt/rocm/core/bin/amdclang /opt/rocm/bin/amdclang))),/opt/rocm)
 ENGINE_SRC = src/common.c src/gguf.c src/model.c src/plan.c src/cpu.c src/hip.c src/gen.c prof/sm_profiler.c
 SRC = $(ENGINE_SRC) src/main.c
 HDR = src/common.h src/gguf.h src/model.h src/backend.h src/gen.h src/q3k.h core/ie_core.h core/ie_ext.h src/iq3s_grid.h $(B)/ie_mk_gen.h prof/sm_profiler.h
