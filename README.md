@@ -155,13 +155,13 @@ Inkling-2-Mini (`OpenUncensored/Inkling-2-Mini-Uncensored`) supports native mult
 A proof-of-concept RDNA3 port is available for **Qwen3.8-27B UD-Q4_K_XL**. It uses native gfx1100 INT8/FP16/BF16 WMMA with explicit fragment-layout conversions, RDNA3 LDS waits, and a native-layout BF16-pair path for Gated DeltaNet. Build artifacts are isolated from the RDNA4 modules:
 
 ```bash
-make -C engine -j2 gfx1100 ROCM_PATH=/opt/rocm/core
+make -C engine -j2 gfx1100    # ROCM_PATH: /opt/rocm/core or /opt/rocm, detected
 sh engine/serve-gfx1100.sh /path/to/Qwen3.8-27B-UD-Q4_K_XL.gguf
 ```
 
 With no model argument, the launcher uses the cached Unsloth revision `4af51b3542f775b0a8e4b310bfb3f17e01c306c9` of this GGUF. `MODEL_GGUF` can override that default; standard Hugging Face cache-location variables are honored.
 
-The API listens at `http://127.0.0.1:8090/v1`. The starting profile is **8K context, 128-token prefill chunks, FP16 KV, and plain decoding**. Pass normal server options after the model path, for example `--ctx 16384 --port 8091`. The launcher keeps Q5_K native and embeddings in VRAM; the file's single Q3_K tensor expands losslessly to the internal Q6_K layout. The cached GGUF is never modified. `IE_API_KEY` is supported.
+The API listens at `http://127.0.0.1:8090/v1`. The starting profile is **8K context, 1024-token prefill chunks, FP16 KV, and plain decoding**. See [RUNNING_GFX1100.md](RUNNING_GFX1100.md) for every option, profiles (fp16 prefill GEMM `IE_GEMM_A2=1`, MTP drafts, Q8 KV, 64K context) and current benchmarks. Pass normal server options after the model path, for example `--ctx 16384 --port 8091`. The launcher keeps Q5_K native and embeddings in VRAM; the file's single Q3_K tensor expands losslessly to the internal Q6_K layout. The cached GGUF is never modified. `IE_API_KEY` is supported.
 
 Validation (Python with NumPy, GPU access required):
 
