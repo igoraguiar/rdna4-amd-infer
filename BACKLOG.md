@@ -18,7 +18,11 @@ needs hip.c's 64-token grid changed.
 `ie_gemm_kx`: KX_T=128 tokens per workgroup, 16 rows x 128 tokens per wave, processed KX_JG=2 token
 tiles at a time (the unpacked weights are reused across all 8; JG=4 spilled 193 VGPRs, JG=2 and 1: 0
 spills). src/hip.c grids use (T + 127) / 128. Cold 3,104-token prefill: chunk 512 ~940 -> ~990 tok/s,
-chunk 128 ~800 -> ~830. `make gfx1100-check` passes. Not verified: real-model greedy output, gfx12 build.
+chunk 128 ~800 -> ~830. `make gfx1100-check` passes. Not verified at the time: real-model
+greedy output, gfx1201 build. Subsequently verified: the 64-token greedy MTP run matches
+bridge-vs-native (`attn-native/mtp-bridge-512.log` vs `mtp-native-512.log`, attention
+session) and the gfx1201 shared module compiles cleanly (fresh build in 2026-11-26,
+only a benign unused-function warning that the kx_nib guard now removes).
 
 ### Re-profile and ablations after KX_T=128 (chunk 512, 2,049 synthetic tokens, ms of ops)
 Q5_K / IQ4_XS: baseline ~203-206 / ~111-113 (run-to-run noise ~±5). No min term 193 / 114; no
@@ -96,3 +100,15 @@ matched bit for bit. Latency increased in every case. At 5,120 x 17,408
 and chunk 512, median Q5_K latency rose from
 1.599 to 1.702 ms and IQ4_XS rose from 1.483 to 1.524 ms. The experiment
 is saved under `engine/build-gfx1100/kx-kb2/`.
+
+### Two K blocks per step, JG=4 (2026-11-26, follow-up)
+`ie_gemm_kx`: GK_KB 4 -> 2 with KX_JG 2 -> 4 (one unpack feeds 4 token tiles,
+GK_R stays 128, GK_WJ 8). kx-kb2's resource win (LDS 52 -> 28 KiB, 255 -> 202
+VGPRs) and the JG=2 -> 4 unpack amortization were combined; jg4kb4 spills (193
+VGPRs, documented above). Bitwise identical to the baseline. Direct timing
+(bench.py, kinds 5/6, rows x cols, t) shows the smaller step dominates the win:
+kind=5: 135x256 t=129 0.0283 -> 0.0293; 5120x17408 t=128 0.4565 -> 0.5272;
+t=512 1.5650 -> 1.6868; 17408x5120 t=512 1.4750 -> 1.5593; 10240x5120 t=512 0.8642 -> 0.9153.
+kind=6: 135x256 0.0160 -> 0.0157; 5120x17408 t=128 0.4320 -> 0.4454; t=512 1.4622 -> 1.4924;
+17408x5120 t=512 1.3908 -> 1.3887; 10240x5120 t=512 0.8539 -> 0.8475.
+Not merged. Experiment saved under `engine/build-gfx1100/kx-jg4kb2/`.

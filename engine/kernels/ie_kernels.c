@@ -1851,6 +1851,7 @@ const v8i zm = (v8i)(0x4B400000); /* see ie_gemm_q8 */
 #undef GK_STORE_X
 }
 
+#if defined(__gfx1100__) /* gfx1100 only: the gfx1201 path inlines the same steps */
 /* One 16-byte weight fragment of ie_gemm_kx: the low (sh = 0) or high nibbles, hb = the 16 high bits (Q5_K). */
 static inline __attribute__((always_inline)) u32x4 kx_nib(u32x4 w, u32 hb, u32 kind, u32 sh) {
   u32x4 n = sh ? (w >> 4) & 0x0F0F0F0Fu : w & 0x0F0F0F0Fu;
@@ -1862,6 +1863,7 @@ static inline __attribute__((always_inline)) u32x4 kx_nib(u32x4 w, u32 hb, u32 k
   }
   return n;
 }
+#endif
 static LDS float kx_sa[2][128u * GK_KB] __attribute__((aligned(32))); /* ie_gemm_kx: da asum per (token, block) */
 /* ie_gemm_q4kr for MAT_Q4K (kind 3), MAT_Q5K (5: the high bit added to the
  * nibble bytes) and MAT_IQ4XS (6: the nibbles mapped to the int8 table, the
