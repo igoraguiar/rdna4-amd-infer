@@ -35,6 +35,28 @@ dual-issue (VOPD) like the sub it replaces. Per element and K block the epilogue
 ### GDN column split (IE_GDN_SPLIT)
 ie_gdn_seq_wmma_gnorm with nv * split workgroups, each owning 128 / split value columns (idle waves only
 stage LDS), then the separate ie_gnorm. Chunk 512 `ie_gdn` row: 38-41 ms -> 35-36 ms (split 2); split 4 is
-slower (54 ms). Logits bit-identical to split 1 (1,500-token prompt). serve-gfx1100.sh defaults it to 2; the
-code default is 1 (gfx12 untested). Per-wave latency is unchanged, so the rest is the gfx11 bf16 pair shim
-(ie11_wmma_bf16_pair) in that kernel: a native-layout version is the larger remaining GDN win.
+slower (54 ms). Logits bit-identical to split 1 (1,500-token prompt).
+`serve-gfx1100.sh` defaults it to 2 and the engine defaults to 1. Per-wave
+latency was unchanged, leaving the gfx11 BF16 pair shim as the next target.
+
+### Native gfx1100 GDN recurrence
+
+`ie_gdn_seq_wmma_gnorm` keeps the state and accumulators in the gfx11 layout. It
+loads replicated A fragments from LDS and uses half-wave exchanges to build B,
+preserving the bridge's BF16 product and K order. The gfx1100 kernel goes from
+2,944 static `ds_bpermute_b32` instructions to zero and uses 250 VGPRs with no
+spills. At split 2 on the RX 7900 XTX, the median synthetic 48-head kernel time
+went from 0.122 to 0.063 ms for 128 tokens and from 0.412 to 0.206 ms for 512.
+Raw output, fused quantized output, and recurrent state matched bit for bit
+across 45 cases covering split 1/2/4 and partial 16- and 32-token tiles.
+On Qwen3.8-27B UD-Q4_K_XL with 2,049 input tokens, the profiled GDN cost
+dropped from 33.0 to 23.0 ms per 512-token chunk. Median throughput over
+three uncached 3,104-token HTTP requests rose from 1,016.2 to 1,033.2 tok/s
+at chunk 512 and from 851.0 to 865.5 tok/s at chunk 128.
+
+Saved log-probabilities were bit-identical on two 1,501-token prompts
+with chunks of 128 and 512.
+The bridge and native modules produced the same 64 greedy tokens in one
+`--draft 5` run. The gfx1100 regression suite passed, including the wide
+Qwen fixture. The shared gfx1201 module compiled, with runtime verification
+on gfx1100.

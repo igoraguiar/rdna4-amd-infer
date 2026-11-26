@@ -307,8 +307,8 @@ KERNEL ie_gdn_wy_wmma(const G float *qk, const G float *vv, const G float *bg, G
 /* 3. Inter-chunk sequential recurrence + output projection + fused ie_gnorm + Q8_0:
  *    Grid: nv workgroups (1 WG per value head h; wave w owns value cols 16*w .. 16*w+15).
  *    Lane (hl = l>>4, rl = l&15) holds st[kd][e] = S[16*kd + 8*hl + e][16*w + rl]
- *    (64 VGPRs/lane), matching the B-operand & D-accumulator layout of gfx12 WMMA
- *    so S0, Delta, and Delta_tilde never stage to LDS.
+ *    (64 VGPRs/lane), in the native WMMA accumulator layout. S0, Delta, and
+ *    Delta_tilde are packed into B operands directly from registers.
  *    If nw != NULL, fuses ie_gnorm (RMSNorm(o) * nw * SiLU(z)) + quant_wave Q8_0,
  *    skipping global FP32 writes when out == NULL (dead_b). If nw == NULL, writes
  *    raw pre-gnorm O to out (compatible with IE_GDN_CHECK=1).
@@ -334,6 +334,72 @@ static LDS __bf16 gw_sq_mh[GC][40] __attribute__((aligned(16)));
 static LDS __bf16 gw_sq_ml[GC][40] __attribute__((aligned(16)));
 static LDS float gw_sq_G[GC];
 
+#if defined(__gfx1100__)
+typedef ie11_s16 gw_seq_bf;
+typedef u32 gw_seq_u32x8 __attribute__((ext_vector_type(8)));
+
+static inline u32 gw_seq_row(u32 hl, u32 e) {
+  return 2u * e + hl;
+}
+
+/* Match the bridge's K order (0..3, 8..11, 4..7, 12..15) in both operands
+ * to preserve the WMMA accumulation order. Each half-wave loads the same A. */
+static inline gw_seq_bf gw_seq_load(const LDSP __bf16 *src, u32 hl) {
+  (void)hl;
+  const u32x4 a = *(const LDSP u32x4 *)src, b = *(const LDSP u32x4 *)(src + 8u);
+  const gw_seq_u32x8 packed = {a[0], a[1], b[0], b[1], a[2], a[3], b[2], b[3]};
+  return __builtin_bit_cast(gw_seq_bf, packed);
+}
+
+/* Exchange packed pairs between the even and odd accumulator rows. Select
+ * the same even/odd BF16 pair in both halves to form the replicated B. */
+static inline gw_seq_bf gw_seq_replicate(gw_bf8 x, u32 hl) {
+  const u32x4 packed = __builtin_bit_cast(u32x4, x);
+  /* Each output packs the even BF16 below the odd BF16. */
+  const u32 low_pair = hl ? 0x05040100u : 0x01000504u;
+  const u32 high_pair = hl ? 0x07060302u : 0x03020706u;
+  gw_seq_u32x8 b;
+#pragma unroll
+  for (u32 i = 0; i < 4u; i++) {
+    const u32 own = packed[i], peer = (u32)xrow_i((int)own);
+    const u32 k = (i & 1u) * 4u + (i & 2u); /* Bridge K order, in packed words. */
+    b[k] = __builtin_amdgcn_perm(own, peer, low_pair);
+    b[k + 1u] = __builtin_amdgcn_perm(own, peer, high_pair);
+  }
+  return __builtin_bit_cast(gw_seq_bf, b);
+}
+
+static inline void gw_seq_split(gw_f8 x, u32 hl, gw_seq_bf *hi, gw_seq_bf *lo) {
+  gw_bf8 h, l;
+  gw_split_f8(x, &h, &l);
+  *hi = gw_seq_replicate(h, hl);
+  *lo = gw_seq_replicate(l, hl);
+}
+
+static inline gw_f8 gw_seq_wmma(gw_seq_bf ah, gw_seq_bf al, gw_seq_bf bh, gw_seq_bf bl, gw_f8 acc) {
+  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bh, acc);
+  acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bl, acc);
+  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(al, bh, acc);
+}
+#else
+typedef gw_bf8 gw_seq_bf;
+
+static inline u32 gw_seq_row(u32 hl, u32 e) {
+  return 8u * hl + e;
+}
+
+static inline gw_seq_bf gw_seq_load(const LDSP __bf16 *src, u32 hl) {
+  return *(const LDSP gw_bf8 *)(src + 8u * hl);
+}
+
+static inline void gw_seq_split(gw_f8 x, u32 hl, gw_seq_bf *hi, gw_seq_bf *lo) {
+  (void)hl;
+  gw_split_f8(x, hi, lo);
+}
+
+#define gw_seq_wmma gw_wmma_pair
+#endif
+
 KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float *W, const G float *Mb,
                              const G float *Gc, const G float *in, const G float *nw, G float *out, G u8 *oq,
                              u32 cd, float eps, u32 is, u32 os, u32 qs,
@@ -355,7 +421,7 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
     for (u32 kd = 0; kd < 8u; kd++)
 #pragma unroll
       for (u32 e = 0; e < 8u; e++)
-        st[kd][e] = pos ? Sp[(16u * kd + 8u * hl + e) * 128u + col] : 0.0f;
+        st[kd][e] = pos ? Sp[(16u * kd + gw_seq_row(hl, e)) * 128u + col] : 0.0f;
 
   float nw_q[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   if (nw) {
@@ -404,14 +470,14 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
     for (u32 mt = 0; mt < 2u; mt++)
 #pragma unroll
       for (u32 v = 0; v < 8u; v++) {
-        const u32 rt = 16u * mt + 8u * hl + v;
+        const u32 rt = 16u * mt + gw_seq_row(hl, v);
         u_reg[mt][v] = act && rt < n ? U[(unsigned long)(t0 + rt) * wrs + h * 128u + col] : 0.0f;
       }
 
     lbarrier();
 
     gw_f8 d_reg[2], o_acc[2];
-    gw_bf8 dh[2], dl[2];
+    gw_seq_bf dh[2], dl[2];
     const float Gn = gw_sq_G[n - 1u], eg = __builtin_expf(Gn);
     d_reg[0] = d_reg[1] = o_acc[0] = o_acc[1] = (gw_f8)(0.0f);
     /* W * S0 and Q * S0 directly from st[kd] registers */
@@ -422,51 +488,51 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
                        {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
 #pragma unroll
     for (u32 kd = 0; kd < 8u; kd++) {
-      gw_bf8 sh, sl;
-      gw_split_f8(st[kd], &sh, &sl);
+      gw_seq_bf sh, sl;
+      gw_seq_split(st[kd], hl, &sh, &sl);
       {
-        const gw_bf8 wh0 = *(const LDSP gw_bf8 *)&gw_sq_u1.w.wh[rl][16u * kd + 8u * hl];
-        const gw_bf8 wl0 = *(const LDSP gw_bf8 *)&gw_sq_u1.w.wl[rl][16u * kd + 8u * hl];
-        const gw_bf8 qh0 = *(const LDSP gw_bf8 *)&gw_sq_qh[rl][16u * kd + 8u * hl];
-        const gw_bf8 ql0 = *(const LDSP gw_bf8 *)&gw_sq_ql[rl][16u * kd + 8u * hl];
-        ws[0] = gw_wmma_pair(wh0, wl0, sh, sl, ws[0]);
-        qs_acc[0] = gw_wmma_pair(qh0, ql0, sh, sl, qs_acc[0]);
+        const gw_seq_bf wh0 = gw_seq_load(&gw_sq_u1.w.wh[rl][16u * kd], hl);
+        const gw_seq_bf wl0 = gw_seq_load(&gw_sq_u1.w.wl[rl][16u * kd], hl);
+        const gw_seq_bf qh0 = gw_seq_load(&gw_sq_qh[rl][16u * kd], hl);
+        const gw_seq_bf ql0 = gw_seq_load(&gw_sq_ql[rl][16u * kd], hl);
+        ws[0] = gw_seq_wmma(wh0, wl0, sh, sl, ws[0]);
+        qs_acc[0] = gw_seq_wmma(qh0, ql0, sh, sl, qs_acc[0]);
       }
       if (n > 16u) {
-        const gw_bf8 wh1 = *(const LDSP gw_bf8 *)&gw_sq_u1.w.wh[16u + rl][16u * kd + 8u * hl];
-        const gw_bf8 wl1 = *(const LDSP gw_bf8 *)&gw_sq_u1.w.wl[16u + rl][16u * kd + 8u * hl];
-        const gw_bf8 qh1 = *(const LDSP gw_bf8 *)&gw_sq_qh[16u + rl][16u * kd + 8u * hl];
-        const gw_bf8 ql1 = *(const LDSP gw_bf8 *)&gw_sq_ql[16u + rl][16u * kd + 8u * hl];
-        ws[1] = gw_wmma_pair(wh1, wl1, sh, sl, ws[1]);
-        qs_acc[1] = gw_wmma_pair(qh1, ql1, sh, sl, qs_acc[1]);
+        const gw_seq_bf wh1 = gw_seq_load(&gw_sq_u1.w.wh[16u + rl][16u * kd], hl);
+        const gw_seq_bf wl1 = gw_seq_load(&gw_sq_u1.w.wl[16u + rl][16u * kd], hl);
+        const gw_seq_bf qh1 = gw_seq_load(&gw_sq_qh[16u + rl][16u * kd], hl);
+        const gw_seq_bf ql1 = gw_seq_load(&gw_sq_ql[16u + rl][16u * kd], hl);
+        ws[1] = gw_seq_wmma(wh1, wl1, sh, sl, ws[1]);
+        qs_acc[1] = gw_seq_wmma(qh1, ql1, sh, sl, qs_acc[1]);
       }
     }
 
-    /* Delta = U - W * S0 (already in B-operand layout for M * Delta!) */
+    /* Delta = U - W * S0 (pack directly for M * Delta) */
 #pragma unroll
     for (u32 mt = 0; mt < 2u; mt++) {
 #pragma unroll
       for (u32 v = 0; v < 8u; v++) {
-        const u32 rt = 16u * mt + 8u * hl + v;
+        const u32 rt = 16u * mt + gw_seq_row(hl, v);
         const float gl = gw_sq_G[rt];
         d_reg[mt][v] = rt < n ? (u_reg[mt][v] - ws[mt][v]) : 0.0f;
         o_acc[mt][v] = rt < n ? (__builtin_expf(gl) * qs_acc[mt][v]) : 0.0f;
       }
-      gw_split_f8(d_reg[mt], &dh[mt], &dl[mt]);
+      gw_seq_split(d_reg[mt], hl, &dh[mt], &dl[mt]);
     }
 
     /* O = diag(gamma) Q S0 + M * Delta (M is lower-triangular: (0,0), (1,0), (1,1)) */
     {
-      const gw_bf8 mh00 = *(const LDSP gw_bf8 *)&gw_sq_mh[rl][8u * hl];
-      const gw_bf8 ml00 = *(const LDSP gw_bf8 *)&gw_sq_ml[rl][8u * hl];
-      o_acc[0] = gw_wmma_pair(mh00, ml00, dh[0], dl[0], o_acc[0]);
+      const gw_seq_bf mh00 = gw_seq_load(&gw_sq_mh[rl][0u], hl);
+      const gw_seq_bf ml00 = gw_seq_load(&gw_sq_ml[rl][0u], hl);
+      o_acc[0] = gw_seq_wmma(mh00, ml00, dh[0], dl[0], o_acc[0]);
       if (n > 16u) {
-        const gw_bf8 mh10 = *(const LDSP gw_bf8 *)&gw_sq_mh[16u + rl][8u * hl];
-        const gw_bf8 ml10 = *(const LDSP gw_bf8 *)&gw_sq_ml[16u + rl][8u * hl];
-        const gw_bf8 mh11 = *(const LDSP gw_bf8 *)&gw_sq_mh[16u + rl][16u + 8u * hl];
-        const gw_bf8 ml11 = *(const LDSP gw_bf8 *)&gw_sq_ml[16u + rl][16u + 8u * hl];
-        o_acc[1] = gw_wmma_pair(mh10, ml10, dh[0], dl[0], o_acc[1]);
-        o_acc[1] = gw_wmma_pair(mh11, ml11, dh[1], dl[1], o_acc[1]);
+        const gw_seq_bf mh10 = gw_seq_load(&gw_sq_mh[16u + rl][0u], hl);
+        const gw_seq_bf ml10 = gw_seq_load(&gw_sq_ml[16u + rl][0u], hl);
+        const gw_seq_bf mh11 = gw_seq_load(&gw_sq_mh[16u + rl][16u], hl);
+        const gw_seq_bf ml11 = gw_seq_load(&gw_sq_ml[16u + rl][16u], hl);
+        o_acc[1] = gw_seq_wmma(mh10, ml10, dh[0], dl[0], o_acc[1]);
+        o_acc[1] = gw_seq_wmma(mh11, ml11, dh[1], dl[1], o_acc[1]);
       }
     }
 
@@ -476,10 +542,10 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
       gw_f8 d_sc;
 #pragma unroll
       for (u32 v = 0; v < 8u; v++) {
-        const u32 rt = 16u * kt + 8u * hl + v;
+        const u32 rt = 16u * kt + gw_seq_row(hl, v);
         d_sc[v] = rt < n ? (__builtin_expf(Gn - gw_sq_G[rt]) * d_reg[kt][v]) : 0.0f;
       }
-      gw_split_f8(d_sc, &dh[kt], &dl[kt]);
+      gw_seq_split(d_sc, hl, &dh[kt], &dl[kt]);
     }
     }
 
@@ -516,14 +582,14 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
     for (u32 kd = 0; kd < 8u; kd++) {
       st[kd] *= eg;
       {
-        const gw_bf8 kh0 = *(const LDSP gw_bf8 *)&gw_sq_u1.kt.kth[16u * kd + rl][8u * hl];
-        const gw_bf8 kl0 = *(const LDSP gw_bf8 *)&gw_sq_u1.kt.ktl[16u * kd + rl][8u * hl];
-        st[kd] = gw_wmma_pair(kh0, kl0, dh[0], dl[0], st[kd]);
+        const gw_seq_bf kh0 = gw_seq_load(&gw_sq_u1.kt.kth[16u * kd + rl][0u], hl);
+        const gw_seq_bf kl0 = gw_seq_load(&gw_sq_u1.kt.ktl[16u * kd + rl][0u], hl);
+        st[kd] = gw_seq_wmma(kh0, kl0, dh[0], dl[0], st[kd]);
       }
       if (n > 16u) {
-        const gw_bf8 kh1 = *(const LDSP gw_bf8 *)&gw_sq_u1.kt.kth[16u * kd + rl][16u + 8u * hl];
-        const gw_bf8 kl1 = *(const LDSP gw_bf8 *)&gw_sq_u1.kt.ktl[16u * kd + rl][16u + 8u * hl];
-        st[kd] = gw_wmma_pair(kh1, kl1, dh[1], dl[1], st[kd]);
+        const gw_seq_bf kh1 = gw_seq_load(&gw_sq_u1.kt.kth[16u * kd + rl][16u], hl);
+        const gw_seq_bf kl1 = gw_seq_load(&gw_sq_u1.kt.ktl[16u * kd + rl][16u], hl);
+        st[kd] = gw_seq_wmma(kh1, kl1, dh[1], dl[1], st[kd]);
       }
     }
 
@@ -533,7 +599,7 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
         for (u32 mt = 0; mt < 2u; mt++)
 #pragma unroll
           for (u32 v = 0; v < 8u; v++) {
-            const u32 rt = 16u * mt + 8u * hl + v;
+            const u32 rt = 16u * mt + gw_seq_row(hl, v);
             if (rt < n) out[(unsigned long)(t0 + rt) * os + h * 128u + col] = o_acc[mt][v];
           }
       }
@@ -544,7 +610,7 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
       for (u32 mt = 0; mt < 2u; mt++)
 #pragma unroll
         for (u32 v = 0; v < 8u; v++) {
-          const u32 rt = 16u * mt + 8u * hl + v;
+          const u32 rt = 16u * mt + gw_seq_row(hl, v);
           gw_sq_u1.o[rt][col] = o_acc[mt][v];
         }
       lbarrier();
@@ -581,7 +647,7 @@ KERNEL ie_gdn_seq_wmma_gnorm(const G float *qk, const G float *U, const G float 
     for (u32 kd = 0; kd < 8u; kd++)
 #pragma unroll
       for (u32 e = 0; e < 8u; e++)
-        Sw[(16u * kd + 8u * hl + e) * 128u + col] = st[kd][e];
+        Sw[(16u * kd + gw_seq_row(hl, e)) * 128u + col] = st[kd][e];
 }
 
 #endif /* !IE_MEGA */
