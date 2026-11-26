@@ -60,3 +60,39 @@ The bridge and native modules produced the same 64 greedy tokens in one
 `--draft 5` run. The gfx1100 regression suite passed, including the wide
 Qwen fixture. The shared gfx1201 module compiled, with runtime verification
 on gfx1100.
+
+### Native gfx1100 prompt attention
+
+`ie_attn_pl` keeps the QK and PV accumulators in the native gfx11 layout.
+It loads replicated K, Q, and V fragments and uses half-wave exchanges for
+the softmax inputs, packed probabilities, and output stores. The FP16 KV
+kernel uses 247 VGPRs with zero spills and removes all 1,032 static
+`ds_bpermute_b32` instructions from the bridge version.
+
+On the RX 7900 XTX, the median direct kernel time at position 1,536 and
+chunk 512 fell from 2.417 to 0.807 ms. On the pinned Qwen3.8-27B
+UD-Q4_K_XL with 2,049 fixed input IDs, the attention row fell from 26.8 to
+7.9 ms per 512-token chunk. Profiled prefill rose from 1,073.2 to 1,108.0
+tok/s. For three uncached 3,104-token HTTP requests per build and chunk
+size, median prefill throughput including HTTP overhead improved from
+1,033.2 to 1,084.0 tok/s at chunk 512 and from 862.0 to 904.2 tok/s at chunk
+128. Saved log-probabilities matched bit for bit on both 1,501-token
+prompts at their respective chunk sizes, as did all 64 greedy tokens in
+the draft-5 run. The gfx1100 regression suite passed. The gfx1201 shared
+module compiled. Runtime coverage was on gfx1100.
+
+Direct comparison passed 36 bitwise cases each for FP16 and Q8 KV,
+covering partial tiles, fused Q8 output, and both Q input paths. At
+position 7,680 and chunk 512 the Q8 kernel took 2.893 ms with the
+occupancy target and 3.204 ms with the target removed, compared with
+10.022 ms through the bridge. The benchmark logs and modules are in
+`engine/build-gfx1100/attn-native/`.
+
+### Two K blocks per step in ie_gemm_kx (2026-11-26)
+
+Reducing the step from four 32-element blocks to two cut LDS use from
+52 to 28 KiB and VGPRs from 255 to 202. All ten Q5_K and IQ4_XS cases
+matched bit for bit. Latency increased in every case. At 5,120 x 17,408
+and chunk 512, median Q5_K latency rose from
+1.599 to 1.702 ms and IQ4_XS rose from 1.483 to 1.524 ms. The experiment
+is saved under `engine/build-gfx1100/kx-kb2/`.

@@ -9,11 +9,11 @@
  *   waves 0 .. GA - 1 (consumers): wave w does query head kh GA + w for the 16
  *     tokens, end to end. S^T = K Q^T per block of PL_NB = 16 keys (the keys
  *     are the rows of the WMMA, the tokens the columns, so a lane's S values
- *     are 8 keys of one token), the online softmax of the lane's token (one
- *     exchange with the lane 16 away), and O^T += V^T P^T: the f16 P values
- *     are the right operand layout as they are, no trip through LDS. The
- *     output tile O^T (256 columns x 16 tokens) stays in 128 registers; the
- *     rescale by exp2(m_old - m_new) is skipped while no lane's maximum grows.
+ *     are 8 keys of one token), the online softmax of the lane's token, and
+ *     O^T += V^T P^T. On gfx1100 the two half-waves exchange scores for
+ *     softmax and replicate f16 P for WMMA using lane exchanges alone. The
+ *     output tile O^T (256 columns x 16 tokens) stays in 128 registers in
+ *     native layout. Rescaling is skipped while no lane's maximum grows.
  *   waves 6, 7 (producers): all K/V staging. 64 threads load the next blocks
  *     into their registers (PL_D blocks in flight: the latency of the loads
  *     is covered by the compute of the earlier blocks), turn them into fp16
@@ -222,6 +222,95 @@ static inline __attribute__((always_inline)) void pl_publish(const pl_slot *s, c
 
 static inline float pl_xrow(float v) { return __builtin_bit_cast(float, xrow_i(__builtin_bit_cast(int, v))); }
 
+#if defined(__gfx1100__)
+typedef ie11_h16 pl_frag;
+typedef u32 pl_u8 __attribute__((ext_vector_type(8)));
+
+/* Both half-waves use the same operands. Keep the bridge's K order
+ * (0..3, 8..11, 4..7, 12..15) to preserve the FP32 accumulation order. */
+static inline pl_frag pl_pack(h8 low, h8 high) {
+  const u32x4 a = __builtin_bit_cast(u32x4, low), b = __builtin_bit_cast(u32x4, high);
+  return __builtin_bit_cast(pl_frag, ((pl_u8){a[0], a[1], b[0], b[1], a[2], a[3], b[2], b[3]}));
+}
+
+static inline pl_frag pl_prob(h8 p, u32 hl) {
+  const u32x4 own = __builtin_bit_cast(u32x4, p);
+  u32x4 peer;
+#pragma unroll
+  for (u32 i = 0; i < 4u; i++) peer[i] = (u32)xrow_i((int)own[i]);
+  const h8 other = __builtin_bit_cast(h8, peer);
+  return pl_pack(hl ? other : p, hl ? p : other);
+}
+
+/* Native C holds even rows in half-wave 0 and odd rows in half-wave 1.
+ * Restore the contiguous halves for the softmax sum and the output stores. */
+static inline v8f pl_contiguous(v8f x, u32 hl) {
+  v8f out;
+#pragma unroll
+  for (u32 i = 0; i < 4u; i++) {
+    const float own = hl ? x[i + 4u] : x[i];
+    const float peer = pl_xrow(hl ? x[i] : x[i + 4u]);
+    out[2u * i] = hl ? peer : own;
+    out[2u * i + 1u] = hl ? own : peer;
+  }
+  return out;
+}
+
+#define pl_wmma __builtin_amdgcn_wmma_f32_16x16x16_f16_w32
+#else
+typedef h8 pl_frag;
+static inline pl_frag pl_prob(h8 p, u32 hl) { (void)hl; return p; }
+static inline v8f pl_contiguous(v8f x, u32 hl) { (void)hl; return x; }
+#define pl_wmma __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12
+#endif
+
+static inline pl_frag pl_kfrag(u32 bf, u32 r, u32 ks, u32 hl) {
+#if defined(__gfx1100__)
+  (void)hl;
+  return pl_pack(*(const LDSP h8 *)(pl_k[bf] + pl_k_off(r, 2u * ks)),
+                 *(const LDSP h8 *)(pl_k[bf] + pl_k_off(r, 2u * ks + 1u)));
+#else
+  return *(const LDSP h8 *)(pl_k[bf] + pl_k_off(r, 2u * ks + hl));
+#endif
+}
+
+static inline pl_frag pl_vfrag(u32 bf, u32 col, u32 hl) {
+#if defined(__gfx1100__)
+  (void)hl;
+  return pl_pack(*(const LDSP h8 *)(pl_vt[bf] + pl_vt_off(col, 0u)),
+                 *(const LDSP h8 *)(pl_vt[bf] + pl_vt_off(col, 1u)));
+#else
+  return *(const LDSP h8 *)(pl_vt[bf] + pl_vt_off(col, hl));
+#endif
+}
+
+static inline pl_frag pl_qfrag16(const G f16 *q, u32 hl) {
+#if defined(__gfx1100__)
+  (void)hl;
+  return pl_pack(*(const G h8 *)q, *(const G h8 *)(q + 8u));
+#else
+  return *(const G h8 *)(q + 8u * hl);
+#endif
+}
+
+static inline pl_frag pl_qfrag(const G float *q, float scale, u32 hl) {
+#if defined(__gfx1100__)
+  (void)hl;
+  h8 a, b;
+#pragma unroll
+  for (u32 i = 0; i < 8u; i++) {
+    a[i] = (f16)(q[i] * scale);
+    b[i] = (f16)(q[i + 8u] * scale);
+  }
+  return pl_pack(a, b);
+#else
+  h8 a;
+#pragma unroll
+  for (u32 i = 0; i < 8u; i++) a[i] = (f16)(q[8u * hl + i] * scale);
+  return a;
+#endif
+}
+
 KERNEL ie_q_scale_f16(const G u8 *q, G f16 *q16, u32 n, u32 qs) {
   const u32 tk = tokid(), i = (wgid() * NT + tid()) * 4u;
   if (i >= n) return;
@@ -273,7 +362,6 @@ PL_ATTR KERNEL ie_attn_pl(const G float *q, const G kvt *kc, const G kvt *vc, G 
   const u32 tq = t0 + rl < T ? t0 + rl : T - 1u;
   const G u8 *qbase = q16 ? (const G u8 *)(q16 + ((unsigned long)tq * n_head + h) * 256u)
                           : ((const G u8 *)q + (unsigned long)tq * qs + (unsigned long)h * 1024u);
-  const u32 vt_lane = (2u * rl + hl) ^ ((rl >> 2) & 1u) ^ (rl >> 3);
   const v8f zero = (v8f)(0.0f);
   v8f o[16];
 #pragma unroll
@@ -283,37 +371,27 @@ PL_ATTR KERNEL ie_attn_pl(const G float *q, const G kvt *kc, const G kvt *vc, G 
   for (u32 k = 0; k < nblk; k++) {
     lbarrier();
     const u32 kb = PL_NB * k, bf = k & 1u;
-    v8f sa = zero, sb = zero; /* two chains: the WMMA of one chain wait for each other */
+    v8f sa = zero, sb = zero; /* independent WMMA accumulation chains */
     if (q16) {
       const G f16 *q16r = (const G f16 *)qbase;
 #pragma clang loop unroll_count(2)
       for (u32 ks = 0; ks < 16u; ks += 2u) {
-        const h8 q0 = *(const G h8 *)(q16r + 16u * ks + 8u * hl);
-        const h8 q1 = *(const G h8 *)(q16r + 16u * (ks + 1u) + 8u * hl);
-        const h8 k0 = *(const LDSP h8 *)(pl_k[bf] + pl_k_off(rl, 2u * ks + hl));
-        const h8 k1 = *(const LDSP h8 *)(pl_k[bf] + pl_k_off(rl, 2u * (ks + 1u) + hl));
-        sa = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(k0, q0, sa);
-        sb = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(k1, q1, sb);
+        const pl_frag q0 = pl_qfrag16(q16r + 16u * ks, hl);
+        const pl_frag q1 = pl_qfrag16(q16r + 16u * (ks + 1u), hl);
+        sa = pl_wmma(pl_kfrag(bf, rl, ks, hl), q0, sa);
+        sb = pl_wmma(pl_kfrag(bf, rl, ks + 1u, hl), q1, sb);
       }
     } else {
       const G float *qr = (const G float *)qbase;
 #pragma clang loop unroll_count(2)
       for (u32 ks = 0; ks < 16u; ks += 2u) {
-        h8 q0, q1;
-#pragma unroll
-        for (u32 e = 0; e < 8u; e++) {
-          q0[e] = (f16)(qr[16u * ks + 8u * hl + e] * qscale);
-          q1[e] = (f16)(qr[16u * (ks + 1u) + 8u * hl + e] * qscale);
-        }
-        const h8 k0 = *(const LDSP h8 *)(pl_k[bf] + pl_k_off(rl, 2u * ks + hl));
-        const h8 k1 = *(const LDSP h8 *)(pl_k[bf] + pl_k_off(rl, 2u * (ks + 1u) + hl));
-        sa = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(k0, q0, sa);
-        sb = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(k1, q1, sb);
+        const pl_frag q0 = pl_qfrag(qr + 16u * ks, qscale, hl);
+        const pl_frag q1 = pl_qfrag(qr + 16u * (ks + 1u), qscale, hl);
+        sa = pl_wmma(pl_kfrag(bf, rl, ks, hl), q0, sa);
+        sb = pl_wmma(pl_kfrag(bf, rl, ks + 1u, hl), q1, sb);
       }
     }
-    float s[8];
-#pragma unroll
-    for (u32 v = 0; v < 8u; v++) s[v] = sa[v] + sb[v];
+    v8f s = pl_contiguous(sa + sb, hl);
     if (kb + (PL_NB - 1u) > pos0 + t0) { /* the block may reach past a token's position: causal mask */
 #pragma unroll
       for (u32 v = 0; v < 8u; v++)
@@ -345,20 +423,17 @@ PL_ATTR KERNEL ie_attn_pl(const G float *q, const G kvt *kc, const G kvt *vc, G 
 #pragma unroll
         for (u32 v = 0; v < 8u; v++) o[nt][v] *= c;
     }
-    const LDSP f16 *vp0 = pl_vt[bf] + 8u * vt_lane;
-    const LDSP f16 *vp1 = pl_vt[bf] + 256u + 8u * (vt_lane ^ 2u);
-    const LDSP f16 *vp2 = pl_vt[bf] + 512u + 8u * (vt_lane ^ 4u);
-    const LDSP f16 *vp3 = pl_vt[bf] + 768u + 8u * (vt_lane ^ 6u);
+    const pl_frag p = pl_prob(pb, hl);
 #pragma unroll
     for (u32 g = 0; g < 4u; g++) {
-      const h8 v0 = *(const LDSP h8 *)(vp0 + 1024u * g);
-      const h8 v1 = *(const LDSP h8 *)(vp1 + 1024u * g);
-      const h8 v2 = *(const LDSP h8 *)(vp2 + 1024u * g);
-      const h8 v3 = *(const LDSP h8 *)(vp3 + 1024u * g);
-      o[4u * g] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v0, pb, o[4u * g]);
-      o[4u * g + 1u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v1, pb, o[4u * g + 1u]);
-      o[4u * g + 2u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v2, pb, o[4u * g + 2u]);
-      o[4u * g + 3u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v3, pb, o[4u * g + 3u]);
+      const pl_frag v0 = pl_vfrag(bf, 64u * g + rl, hl);
+      const pl_frag v1 = pl_vfrag(bf, 64u * g + 16u + rl, hl);
+      const pl_frag v2 = pl_vfrag(bf, 64u * g + 32u + rl, hl);
+      const pl_frag v3 = pl_vfrag(bf, 64u * g + 48u + rl, hl);
+      o[4u * g] = pl_wmma(v0, p, o[4u * g]);
+      o[4u * g + 1u] = pl_wmma(v1, p, o[4u * g + 1u]);
+      o[4u * g + 2u] = pl_wmma(v2, p, o[4u * g + 2u]);
+      o[4u * g + 3u] = pl_wmma(v3, p, o[4u * g + 3u]);
       if (g < 3u) __asm__ volatile("" ::: "memory");
     }
   }
@@ -371,12 +446,13 @@ PL_ATTR KERNEL ie_attn_pl(const G float *q, const G kvt *kc, const G kvt *vc, G 
 #pragma unroll
   for (u32 blk = 0; blk < 8u; blk++) {
     const u32 nt0 = 2u * blk, nt1 = nt0 + 1u;
+    const v8f o0 = pl_contiguous(o[nt0], hl), o1 = pl_contiguous(o[nt1], hl);
     float x0[8], x1[8];
 #pragma unroll
     for (u32 v = 0; v < 8u; v++) {
       const u32 d0 = 32u * blk + 8u * hl + v, d1 = d0 + 16u;
-      float a0 = tk < T ? o[nt0][v] * inv : 0.0f;
-      float a1 = tk < T ? o[nt1][v] * inv : 0.0f;
+      float a0 = tk < T ? o0[v] * inv : 0.0f;
+      float a1 = tk < T ? o1[v] * inv : 0.0f;
       if (gr) {
         a0 *= sigmoidf(gr[h * gstride + d0]);
         a1 *= sigmoidf(gr[h * gstride + d1]);
@@ -431,4 +507,5 @@ PL_ATTR KERNEL ie_attn_pl(const G float *q, const G kvt *kc, const G kvt *vc, G 
   }
 }
 
+#undef pl_wmma
 #endif /* !IE_MEGA && !IE_KV_F32 */
