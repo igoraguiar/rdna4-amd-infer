@@ -281,7 +281,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_GEMV_RAW_Q2K_TR16, K_GEMV_RAW_IQ2XXS_TR16, K_GEMV_RAW_IQ2XS_TR16, K_GEMV_RAW_IQ3XXS_TR16, K_GEMV_RAW_IQ1S_TR16, K_GEMV_RAW_IQ2S_TR16, K_GEMV_RAW_IQ1M_TR16, K_GEMV_RAW_IQ3S_TR16,
        K_GEMV_RAW_TR16_M, K_GEMV_RAW_SWIGLU_TR16, K_ATTN_LONG_MP, K_Q_SCALE_F16, K_GEMV_Q4K_SWIGLU,
        K_GEMV_IQ4NL, K_GEMV_IQ4NL_TR, K_GEXP_RAW, K_GEXP_RAW_T, K_GEMM_RQ_EXP_IQ3XXS, K_ADD_T, K_KV_T,
-       K_VCLIP, K_ATTN_RES, K_LOOP_GATE, K_SCONV, K_SCONV_RING, K_REL_ATTN, K_REL_ATTN_PF, K_SITU, K_LOGIT_CAP,
+       K_VCLIP, K_ATTN_RES, K_LOOP_GATE, K_SCONV, K_SCONV_RING, K_REL_ATTN, K_REL_ATTN_PF, K_SITU, K_LOGIT_CAP, K_GEMM_A5, K_Q8_F16N,
        K_SALUKI_LORA_B, K_SALUKI_IQ2XXS_TR8, K_SALUKI_ATTN_LONG_MP, K_SALUKI_IQ1S_Q8_TR8, K_SALUKI_GDN1P,
        K_SALUKI_IQ2S_TR8, K_SALUKI_IQ1S_TR8, K_SALUKI_IQ1S_DOWN_TR8, K_SALUKI_LORA_B_T32, K_SALUKI_IQ2XXS_TR9,
        K_SALUKI_LORA_A_T4, K_SALUKI_LORA_A_T1, K_SALUKI_LORA_A_V4,
@@ -408,7 +408,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_gemv_raw_tr16_m", "ie_gemv_raw_swiglu_tr16", "ie_attn_long_mp", "ie_q_scale_f16", "ie_gemv_q4k_swiglu",
                "ie_gemv_iq4nlq8", "ie_gemv_iq4nlq8_tr", "ie_gexp_raw", "ie_gexp_raw_t", "ie_gemm_rq_exp_iq3xxs",
                "ie_add_t", "ie_kv_store_t", "ie_vclip", "ie_attn_res", "ie_loop_gate", "ie_sconv",
-               "ie_sconv_ring_store", "ie_rel_attn", "ie_rel_attn_pf", "ie_situ", "ie_logit_cap",
+               "ie_sconv_ring_store", "ie_rel_attn", "ie_rel_attn_pf", "ie_situ", "ie_logit_cap", "ie_gemm_a5", "ie_q8_f16n",
                "ie_saluki_lora_b", "ie_saluki_iq2xxs_tr8_r4", "ie_saluki_attn_long_mp", "ie_saluki_iq1s_q8_tr8", "ie_saluki_gdn1p",
                "ie_saluki_iq2s_tr8", "ie_saluki_iq1s_tr8", "ie_saluki_iq1s_down_tr8", "ie_saluki_lora_b_t32", "ie_saluki_iq2xxs_tr9",
                "ie_saluki_lora_a_t4", "ie_saluki_lora_a_t1", "ie_saluki_lora_a_v4",
@@ -775,7 +775,11 @@ typedef struct {
   double host_ms;
   uint32_t host_n;
   uint64_t host_launches;
-  void *xh;         /* ie_gemm_q4k_h: the fp16 activations of a chunk (T x the largest Q4_K K) */
+  void *xh;         /* ie_gemm_q4k_h: the fp16 activations of a chunk (T x the largest Q4_K K); ie_gemm_a5: the K panels */
+  int has_a5;       /* the code object has ie_gemm_a5 + ie_q8_f16n (gfx1100) */
+  const void *xh_src; /* ie_gemm_a5: xh holds the panels of these Q8 rows (xh_t tokens, xh_nb blocks, stride xh_xs) */
+  u32 xh_t, xh_nb, xh_xs;
+  uint64_t xh_n;    /* ... as of launch_n == xh_n (any other launch since: stale) */
   size_t xh_bytes;
   void *rq;         /* ie_requant_sb output (prompt chunks): T x the largest Q4_K input row */
   size_t rq_bytes;
@@ -933,6 +937,13 @@ static int gx_wmma(const gpu_backend *b, u32 T, u32 nb, u32 kind) {
   if (gmin < 0) gmin = getenv("IE_GEMM_MIN") ? atoi(getenv("IE_GEMM_MIN")) : 17;
   return on && (on == 1 || (u32)on == kind) && (int)T >= gmin && nb % 4u == 0u &&
          (kind == (u32)MAT_Q4 || kind == (u32)MAT_Q4K || kind == (u32)MAT_Q5K || kind == (u32)MAT_IQ4XS || kind == (u32)MAT_IQ4NL);
+}
+/* IE_GEMM_A2=1 (gfx1100): the Q5_K / IQ4_XS chunks of ie_gemm_kx run as ie_gemm_a5 (the weights dequantized to
+ * fp16 in LDS, fp16 activations from ie_q8_f16n, fp16 WMMA with f32 sums: ~1.3x the int8 kernel, not bitwise equal). */
+static int a2_on(void) {
+  static int on = -1;
+  if (on < 0) on = getenv("IE_GEMM_A2") && getenv("IE_GEMM_A2")[0] == '1';
+  return on;
 }
 #define IE_MS_MAXP 8192u /* the pairs (token, choice) of a chunk: kernels/ie_kernels.c MS_MAXP */
 static int gq_use(const gpu_backend *b, uint32_t pos) { return b->attn_gq && pos + 1u >= b->gq_min; }
@@ -2641,6 +2652,11 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_q4k_swiglu = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
+    if (i == K_GEMM_A5 || i == K_Q8_F16N) { /* optional (gfx1100 only): IE_GEMM_A2=1 */
+      const int ok = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
+      b->has_a5 = i == K_GEMM_A5 ? ok : b->has_a5 && ok;
+      continue;
+    }
     HIP(H.ModuleGetFunction(&b->k[i], b->mod, kname[i]));
   }
   hsaco_parse_kmeta_mem(b, (const uint8_t *)img, (size_t)sz, 0, K_SALUKI_LORA_B);
@@ -3290,7 +3306,9 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     }
     size_t mk = 0; /* the largest Q4_K K (fp16 bytes per token), or scaled fp16 Q for ie_attn_pl */
     for (uint32_t i = 0; i < g->n_ops; i++)
-      if (g->ops[i].kind == OP_GEMV_Q4K && (size_t)g->ops[i].w->nb * 64u > mk) mk = (size_t)g->ops[i].w->nb * 64u;
+      if ((g->ops[i].kind == OP_GEMV_Q4K || (a2_on() && b->has_a5 && (g->ops[i].kind == OP_GEMV_Q5K || g->ops[i].kind == OP_GEMV_IQ4XS))) &&
+          (size_t)g->ops[i].w->nb * 64u > mk)
+        mk = (size_t)g->ops[i].w->nb * 64u; /* ie_gemm_a5's panels: the same T x nb x 64 bytes */
     if (b->has_pl && m->hd == 256u && (size_t)m->n_head * 512u > mk) mk = (size_t)m->n_head * 512u;
     if (mk) {
       b->xh_bytes = mk * g->T;
@@ -5269,7 +5287,18 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           u32 zero = 0u, one = 1u, kind = (u32)o->w->kind, xs = g->bufs[o->a].stride, ys = g->bufs[o->b].stride,
               rs = o->res >= 0 ? g->bufs[o->res].stride : 0u;
           void *args[] = {&w0, &w1, &A, &B, &rows, &nb, &nul, &nul, &T, &zero, &zero, &xs, &ys, &one, &kind, &R, &rs};
-          if (gx_wmma(b, T, nb, kind) && !getenv("IE_GEMM_KX_NOD")) launch_t(b, K_GEMM_KX, (rows + 127u) / 128u, (T + 127u) / 128u, args);
+          if (gx_wmma(b, T, nb, kind) && !getenv("IE_GEMM_KX_NOD") && a2_on() && b->has_a5 && b->xh && (kind == (u32)MAT_Q5K || kind == (u32)MAT_IQ4XS) &&
+              (size_t)T * nb * 64u <= b->xh_bytes) {
+            /* the panels of A once per run of GEMMs on the same Q8 rows (no other launch between) */
+            void *X = b->xh;
+            if (mk.rec || b->xh_src != A || b->xh_t != T || b->xh_nb != nb || b->xh_xs != xs || b->xh_n != launch_n) {
+              void *ca[] = {&A, &X, &nb, &T, &xs};
+              launch(b, K_Q8_F16N, (nb * T + 255u) / 256u, ca);
+            }
+            void *aa[] = {&w0, &w1, &X, &B, &rows, &nb, &nul, &nul, &T, &zero, &zero, &T, &ys, &one, &kind, &R, &rs};
+            launch_t(b, K_GEMM_A5, (rows + 63u) / 64u, (T + 255u) / 256u, aa);
+            b->xh_src = B == A ? NULL : A, b->xh_t = T, b->xh_nb = nb, b->xh_xs = xs, b->xh_n = launch_n;
+          } else if (gx_wmma(b, T, nb, kind) && !getenv("IE_GEMM_KX_NOD")) launch_t(b, K_GEMM_KX, (rows + 127u) / 128u, (T + 127u) / 128u, args);
           else {
             if (nb > 128u) {
               /* gexp_t's staging is bounded to 128 blocks. Native Qwen
