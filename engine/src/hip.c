@@ -262,7 +262,7 @@ static hipError_t ie_event_create_notiming(hipEvent_t *ev) {
 
 /* Kernels of ie_kernels.hsaco. */
 enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV_F32, K_BIAS, K_ADD, K_SWIGLU, K_ROPE, K_KV,
-       K_ATTN, K_ARGMAX, K_ROPE_KV, K_ATTN_SPLIT, K_EMBED_Q8, K_QKN_ROPE_KV, K_GDN, K_GEMV_Q8_T, K_GEMV_Q8_TR, K_GEMM_Q8, K_RING_STORE, K_ATTN_PF, K_GEMM_H, K_GNORM, K_GDN1, K_RMSNORM_T, K_ATTN_PFG, K_GDN_PREP, K_GDN_WY, K_GDN_SEQ, K_GEMM_Q8R, K_GEMV_Q4K, K_GEMV_Q4K_TR, K_GEMM_Q4KR, K_GEMV_F32_T, K_GEMV_Q4K_TR8, K_GEMV_Q6K, K_GEMV_Q6K_TR, K_GEMV_Q6K_TR8, K_GEMM_Q6KR, K_GEMV_F32_TW, K_GEMV_Q4K_TS2, K_GEMV_Q6K_TS2, K_ATTN_SPLIT_T, K_TOPK_PART, K_TOPK_MERGE, K_ATTN_KV, K_ATTN_FA, K_ATTN_FA_Q8, K_ATTN_FA2, K_GEMM_F32_S, K_GEMM_Q4KR_SB, K_REQUANT_SB, K_Q8_F16, K_GEMM_Q4K_H, K_GEMM_Q4K_H256, K_COPY_ROWS, K_DF_CONV, K_DF_QKV, K_DF_ATTN, K_GEMV_Q5K, K_GEMV_IQ4XS, K_GEXP, K_MOE_ROUTE, K_MOE_SUM, K_QKN_ROPE_KV2, K_ATTN_SW, K_ATTN_GQ, K_GEXP_T, K_MOE_SORT, K_ATTN_FA_SW, K_GEMM_KX, K_GEMV_RAW_Q2K, K_GEMV_RAW_IQ2XXS, K_GEMV_RAW_IQ2XS, K_GEMV_RAW_IQ3XXS, K_GEMV_RAW_IQ1S, K_GEMV_RAW_IQ2S, K_GEMV_RAW_IQ1M, K_GEMV_RAW_IQ3S,
+       K_ATTN, K_ARGMAX, K_ROPE_KV, K_ATTN_SPLIT, K_EMBED_Q8, K_EMBED_Q8_BATCH, K_QKN_ROPE_KV, K_GDN, K_GEMV_Q8_T, K_GEMV_Q8_TR, K_GEMM_Q8, K_RING_STORE, K_ATTN_PF, K_GEMM_H, K_GNORM, K_GDN1, K_RMSNORM_T, K_ATTN_PFG, K_GDN_PREP, K_GDN_WY, K_GDN_SEQ, K_GEMM_Q8R, K_GEMV_Q4K, K_GEMV_Q4K_TR, K_GEMM_Q4KR, K_GEMV_F32_T, K_GEMV_Q4K_TR8, K_GEMV_Q6K, K_GEMV_Q6K_TR, K_GEMV_Q6K_TR8, K_GEMM_Q6KR, K_GEMV_F32_TW, K_GEMV_Q4K_TS2, K_GEMV_Q6K_TS2, K_ATTN_SPLIT_T, K_TOPK_PART, K_TOPK_MERGE, K_ATTN_KV, K_ATTN_FA, K_ATTN_FA_Q8, K_ATTN_FA2, K_GEMM_F32_S, K_GEMM_Q4KR_SB, K_REQUANT_SB, K_Q8_F16, K_GEMM_Q4K_H, K_GEMM_Q4K_H256, K_COPY_ROWS, K_DF_CONV, K_DF_QKV, K_DF_ATTN, K_GEMV_Q5K, K_GEMV_IQ4XS, K_GEXP, K_MOE_ROUTE, K_MOE_SUM, K_QKN_ROPE_KV2, K_ATTN_SW, K_ATTN_GQ, K_GEXP_T, K_MOE_SORT, K_ATTN_FA_SW, K_GEMM_KX, K_GEMV_RAW_Q2K, K_GEMV_RAW_IQ2XXS, K_GEMV_RAW_IQ2XS, K_GEMV_RAW_IQ3XXS, K_GEMV_RAW_IQ1S, K_GEMV_RAW_IQ2S, K_GEMV_RAW_IQ1M, K_GEMV_RAW_IQ3S,
        K_GEMV_RAW_Q2K_TR, K_GEMV_RAW_IQ2XXS_TR, K_GEMV_RAW_IQ2XS_TR, K_GEMV_RAW_IQ3XXS_TR, K_GEMV_RAW_IQ1S_TR, K_GEMV_RAW_IQ2S_TR, K_GEMV_RAW_IQ1M_TR, K_GEMV_RAW_IQ3S_TR,
        K_GEMV_IQ4XS_TR, K_GDN_REPLAY,
        K_GEMV_IQ4XS_TR8,
@@ -388,7 +388,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
 static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "ie_quant_q8", "ie_gemv_q4q8", "ie_gemv_q8q8",
                                  "ie_gemv_f32", "ie_bias",      "ie_add",     "ie_swiglu",   "ie_rope",
                                  "ie_kv_store", "ie_attn",      "ie_argmax",   "ie_rope_kv", "ie_attn_split",
-                                 "ie_embed_q8", "ie_qkn_rope_kv", "ie_gdn", "ie_gemv_q8q8_t", "ie_gemv_q8q8_tr", "ie_gemm_q8", "ie_ring_store", "ie_attn_pf", "ie_gemm_h", "ie_gnorm", "ie_gdn1", "ie_rmsnorm_t", "ie_attn_pfg", "ie_gdn_prep", "ie_gdn_wy", "ie_gdn_seq", "ie_gemm_q8r", "ie_gemv_q4kq8", "ie_gemv_q4kq8_tr", "ie_gemm_q4kr", "ie_gemv_f32_t", "ie_gemv_q4kq8_tr8", "ie_gemv_q6kq8", "ie_gemv_q6kq8_tr", "ie_gemv_q6kq8_tr8", "ie_gemm_q6kr", "ie_gemv_f32_tw", "ie_gemv_q4kq8_ts2", "ie_gemv_q6kq8_ts2", "ie_attn_split_t", "ie_topk_part", "ie_topk_merge", "ie_attn_kv", "ie_attn_fa", "ie_attn_fa_q8", "ie_attn_fa2", "ie_gemm_f32_s", "ie_gemm_q4kr_sb", "ie_requant_sb", "ie_q8_f16", "ie_gemm_q4k_h", "ie_gemm_q4k_h256", "ie_copy_rows", "ie_df_conv", "ie_df_qkv", "ie_df_attn", "ie_gemv_q5kq8", "ie_gemv_iq4xsq8", "ie_gexp", "ie_moe_route", "ie_moe_sum", "ie_qkn_rope_kv2", "ie_attn_sw", "ie_attn_gq", "ie_gexp_t", "ie_moe_sort", "ie_attn_fa_sw", "ie_gemm_kx", "ie_gemv_raw_q2k", "ie_gemv_raw_iq2xxs", "ie_gemv_raw_iq2xs", "ie_gemv_raw_iq3xxs", "ie_gemv_raw_iq1s", "ie_gemv_raw_iq2s", "ie_gemv_raw_iq1m", "ie_gemv_raw_iq3s",
+                                 "ie_embed_q8", "ie_embed_q8_batch", "ie_qkn_rope_kv", "ie_gdn", "ie_gemv_q8q8_t", "ie_gemv_q8q8_tr", "ie_gemm_q8", "ie_ring_store", "ie_attn_pf", "ie_gemm_h", "ie_gnorm", "ie_gdn1", "ie_rmsnorm_t", "ie_attn_pfg", "ie_gdn_prep", "ie_gdn_wy", "ie_gdn_seq", "ie_gemm_q8r", "ie_gemv_q4kq8", "ie_gemv_q4kq8_tr", "ie_gemm_q4kr", "ie_gemv_f32_t", "ie_gemv_q4kq8_tr8", "ie_gemv_q6kq8", "ie_gemv_q6kq8_tr", "ie_gemv_q6kq8_tr8", "ie_gemm_q6kr", "ie_gemv_f32_tw", "ie_gemv_q4kq8_ts2", "ie_gemv_q6kq8_ts2", "ie_attn_split_t", "ie_topk_part", "ie_topk_merge", "ie_attn_kv", "ie_attn_fa", "ie_attn_fa_q8", "ie_attn_fa2", "ie_gemm_f32_s", "ie_gemm_q4kr_sb", "ie_requant_sb", "ie_q8_f16", "ie_gemm_q4k_h", "ie_gemm_q4k_h256", "ie_copy_rows", "ie_df_conv", "ie_df_qkv", "ie_df_attn", "ie_gemv_q5kq8", "ie_gemv_iq4xsq8", "ie_gexp", "ie_moe_route", "ie_moe_sum", "ie_qkn_rope_kv2", "ie_attn_sw", "ie_attn_gq", "ie_gexp_t", "ie_moe_sort", "ie_attn_fa_sw", "ie_gemm_kx", "ie_gemv_raw_q2k", "ie_gemv_raw_iq2xxs", "ie_gemv_raw_iq2xs", "ie_gemv_raw_iq3xxs", "ie_gemv_raw_iq1s", "ie_gemv_raw_iq2s", "ie_gemv_raw_iq1m", "ie_gemv_raw_iq3s",
                "ie_gemv_raw_q2k_tr", "ie_gemv_raw_iq2xxs_tr", "ie_gemv_raw_iq2xs_tr", "ie_gemv_raw_iq3xxs_tr", "ie_gemv_raw_iq1s_tr", "ie_gemv_raw_iq2s_tr", "ie_gemv_raw_iq1m_tr", "ie_gemv_raw_iq3s_tr",
                "ie_gemv_iq4xsq8_tr", "ie_gdn_replay",
                "ie_gemv_iq4xsq8_tr8",
@@ -720,6 +720,7 @@ typedef struct {
   int kv_only;             /* sec == 4: run only the MTP KV-write prefix (skipping wq + q-heads + post-KV ops) */
   int has_topk_fast;       /* the code object has ie_topk_max and ie_topk_sel */
   int has_pl;              /* the code object has ie_attn_pl (prompt-chunk attention at long positions) */
+  int has_embed_q8_batch;  /* the code object has ie_embed_q8_batch (one batch launch per prompt chunk) */
   int has_gdn1p;           /* the code object has ie_gdn1p (linear attention of a verify run, state-free work ahead of the loop) */
   int has_q8ts;            /* the code object has ie_gemv_q8q8_ts (few-row Q8 GEMV over more workgroups) */
   int has_dfg;             /* the code object has ie_df_attn_g (DFlash attention, the reads shared per KV head) */
@@ -795,6 +796,12 @@ typedef struct {
   u32 ink_toks_ring;
   u32 ink_toks_cap;
   u32 ink_toks_slot;        /* R50 (H09): per-slot pinned ring capacity (>= 512, matches g->T up to 1024) */
+  u32 *embed_toks_dev;      /* generic prefill batched embed token ids on device (K_EMBED_Q8_BATCH) */
+  u32 *embed_toks_pin;      /* 16 * slot * 4 pinned ring for that H2D */
+  hipEvent_t embed_toks_ev[16]; /* per-slot H2D completion fence, like ink_toks_ev */
+  u32 embed_toks_ring;
+  u32 embed_toks_cap;
+  u32 embed_toks_slot;      /* per-slot pinned ring capacity (>= 512, matches g->T up to 1024) */
   u32 *am_pin;              /* 256 B pinned host buffer for T=1 argmax, verify argmax, and DSpark zbuf D2H */
   u32 *ink_lc_count;        /* inkling2 R6 wfg_gate_norm per-(ctrl, t_tile) atomic counters */
   hipStream_t ink_gstream;  /* dedicated non-blocking stream for inkling2 HIP Graph capture/replay */
@@ -2510,6 +2517,10 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_pl = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
+    if (i == K_EMBED_Q8_BATCH) { /* optional: a code object without it keeps per-token ie_embed_q8 launches */
+      b->has_embed_q8_batch = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
+      continue;
+    }
     if (i == K_GEMV_IQ4XS_TR8) { /* optional: without it IQ4_XS keeps ie_gemv_iq4xsq8_tr */
       b->has_iq4tr8 = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
@@ -2879,6 +2890,15 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       const size_t lc_cb = (size_t)(4u * (lc_tiles ? lc_tiles : 1u)) * 4u;
       HIP(H.Malloc((void **)&b->ink_lc_count, lc_cb));
       HIP(H.Memset(b->ink_lc_count, 0, lc_cb));
+    }
+    { /* 16 slots * 4 KB pinned ring for the per-chunk batched embed upload (K_EMBED_Q8_BATCH) */
+      b->embed_toks_cap = g->T ? g->T : 16u;
+      b->embed_toks_slot = g->T > 512u ? g->T : 512u;
+      HIP(H.Malloc((void **)&b->embed_toks_dev, (size_t)b->embed_toks_cap * 4u));
+      if (H.HostMalloc((void **)&b->embed_toks_pin, (size_t)16u * b->embed_toks_slot * 4u, 0) != 0) b->embed_toks_pin = NULL;
+      if (b->embed_toks_pin) {
+        for (u32 k = 0; k < 16u; k++) HIP(ie_event_create_notiming(&b->embed_toks_ev[k]));
+      }
     }
   }
   {
@@ -4728,6 +4748,12 @@ static inline u32 buf_row(const buf *B, u32 t) { return B->rows && t >= B->rows 
 static int normf_on(void) {
   static int on = -1;
   if (on < 0) on = !(getenv("IE_NORM_F") && getenv("IE_NORM_F")[0] == '0');
+  return on;
+}
+/* IE_EMBED_BATCH=0: keep the per-token ie_embed_q8 launches (debug / A-B testing). */
+static int embed_batch_on(void) {
+  static int on = -1;
+  if (on < 0) on = !(getenv("IE_EMBED_BATCH") && getenv("IE_EMBED_BATCH")[0] == '0');
   return on;
 }
 
@@ -9126,6 +9152,47 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
         continue;
       }
     }
+    /* generic batched prefill Q8 embedding (the Inkling-2 R2 path above handles ARCH_INKLING2;
+     * this is the non-Inkling2 path: T launches -> 1 launch per chunk, no per-token argument
+     * packing, one H2D upload of the token ids (pinned ring, like the Inkling-2 path). The
+     * per-token launches stay as the fallback (the kernel is optional). */
+    if (k == OP_EMBED && T > 1u && !b->base.ext_rows && !gdump_on() && embed_batch_on() &&
+        b->has_embed_q8_batch && mk_ok_k(K_EMBED_Q8_BATCH)) {
+      const op *oe = &g->ops[i];
+      const mat *tm = oe->w ? oe->w : &b->m->tok;
+      const u32 rows_cap = g->bufs[oe->a].rows;
+      if (tm->kind == MAT_Q8 && (oe->escale <= 0.0f || oe->escale == 1.0f) && tm->nb > 0u &&
+          (rows_cap == 0u || T <= rows_cap)) {
+        u32 *dev = b->embed_toks_dev;
+        u32 *pin = b->embed_toks_pin;
+        if (T > b->embed_toks_cap) {
+          if (dev) H.Free(dev);
+          HIP(H.Malloc((void **)&b->embed_toks_dev, (size_t)T * 4u));
+          b->embed_toks_dev = dev = b->embed_toks_dev;
+          b->embed_toks_cap = T;
+          pin = NULL;
+        }
+        if (pin && T <= b->embed_toks_slot) {
+          const u32 ridx = b->embed_toks_ring++;
+          const u32 rslot = ridx & 15u;
+          if (ridx >= 16u && b->embed_toks_ev[rslot]) HIP(H.EventSynchronize(b->embed_toks_ev[rslot]));
+          u32 *tp = pin + (size_t)rslot * b->embed_toks_slot;
+          memcpy(tp, toks, (size_t)T * 4u);
+          HIP(H.MemcpyAsync(dev, tp, (size_t)T * 4u, hipMemcpyHostToDevice, cur_stream));
+          HIP(H.EventRecord(b->embed_toks_ev[rslot], cur_stream));
+        } else {
+          HIP(H.Memcpy(dev, toks, (size_t)T * 4u, hipMemcpyHostToDevice));
+        }
+        void *t0 = oe->w ? b->d[i].w0 : b->tok0, *t1 = oe->w ? b->d[i].w1 : b->tok1;
+        void *out = b->arena + g->bufs[oe->a].off + oe->aoff;
+        u32 nb = tm->nb, os = g->bufs[oe->a].stride, TT = T;
+        float sc = oe->escale > 0.0f ? oe->escale : 1.0f;
+        void *ea[] = {&t0, &t1, &dev, &out, &nb, &os, &sc, &TT};
+        launch_t(b, K_EMBED_Q8_BATCH, (nb + 7u) / 8u, T, ea);
+        if (b->prof && (i < g->n_main || b->prof == 3)) HIP(H.EventRecord(b->pev[i], NULL));
+        continue;
+      }
+    }
     /* external vision embeddings injected directly into OP_EMBED output rows (non-Inkling2;
      * Inkling2 injects after OP_RMSNORM(tok_norm) so vision embeddings bypass token_embd_norm). */
     if (k == OP_EMBED && b->base.ext_rows && b->m->arch != ARCH_INKLING2) {
@@ -12014,6 +12081,11 @@ static void gpu_close(backend *bk) {
   if (b->ink_toks_pin) {
     for (u32 k = 0; k < 16u; k++) if (b->ink_toks_ev[k]) H.EventDestroy(b->ink_toks_ev[k]);
     H.HostFree(b->ink_toks_pin);
+  }
+  if (b->embed_toks_dev) H.Free(b->embed_toks_dev);
+  if (b->embed_toks_pin) {
+    for (u32 k = 0; k < 16u; k++) if (b->embed_toks_ev[k]) H.EventDestroy(b->embed_toks_ev[k]);
+    H.HostFree(b->embed_toks_pin);
   }
   if (b->snap_pin) {
     H.EventDestroy(b->snap_ev[0]), H.EventDestroy(b->snap_ev[1]);

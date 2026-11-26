@@ -291,6 +291,23 @@ KERNEL ie_embed_q8(G float *out, const G u32 *qw, const G f16 *qs, u32 nb, u32 t
   }
 }
 
+/* Batched Q8 embedding of a prompt chunk: grid.y = T (token index), one workgroup
+ * per 8 blocks of one token (one wave per block, lane j of the wave holds element j
+ * of the block). out is the chunk embedding buffer [T tokens][nb * 32 floats],
+ * per-token stride os bytes. ot[b * 32 + l] = qs * qv * sc, same operation order as
+ * ie_embed_q8 (bitwise identical). */
+KERNEL ie_embed_q8_batch(const G u32 *qw, const G f16 *qs, const G u32 *toks, G float *out, u32 nb, u32 os, float sc, u32 T) {
+  const u32 t = tokid();
+  if (t >= T) return;
+  const u32 b = wgid() * 8u + (tid() >> 5u);
+  if (b >= nb) return;
+  const u32 l = lane();
+  const u32 tok = toks[t];
+  const u32 w = qw[ie_q8_dst_word(tok, b, l >> 2u, nb)];
+  G float *ot = (G float *)((G u8 *)out + (unsigned long)t * os);
+  ot[b * 32u + l] = (float)qs[ie_q8_dst_scale(tok, b, nb)] * (float)(i8)ie_byte(w, l & 3u) * sc;
+}
+
 /* out = row tok of an f32 matrix. One workgroup. */
 KERNEL ie_embed_f32(G float *out, const G float *f, u32 cols, u32 tok, float sc) {
   for (u32 e = tid(); e < cols; e += NT) out[e] = f[(unsigned long)tok * cols + e] * sc;

@@ -112,3 +112,22 @@ t=512 1.5650 -> 1.6868; 17408x5120 t=512 1.4750 -> 1.5593; 10240x5120 t=512 0.86
 kind=6: 135x256 0.0160 -> 0.0157; 5120x17408 t=128 0.4320 -> 0.4454; t=512 1.4622 -> 1.4924;
 17408x5120 t=512 1.3908 -> 1.3887; 10240x5120 t=512 0.8539 -> 0.8475.
 Not merged. Experiment saved under `engine/build-gfx1100/kx-jg4kb2/`.
+
+### Host-level prefill wins, 2026-11-26 (chunk 1024 + one batched embed)
+`serve-gfx1100.sh`: default chunk 128 -> 1024 (arena 52 MB -> 276 MB, ~4.1 GB free,
+no kernel changes). New `ie_embed_q8_batch` (kernels/ie_kernels.c): one launch per prompt
+chunk (grid.y = T, one wave per block, 8 blocks per workgroup) instead of one per token,
+with an H2D upload of the token ids through a 16-slot pinned ring (the Inkling-2 pattern).
+Wired in `run_ops` for the non-Inkling2 archs: gated on `T > 1`, Q8 embedding,
+`escale` in {0, 1}, no vision rows, and the megakernel-not-active (else the per-token launches
+stay, so MTP verify with the megakernel is untouched). `IE_EMBED_BATCH=0` forces the per-token
+path (A/B testing). On Qwen3.8-27B UD-Q4_K_XL (2,049 synthetic tokens), this tree:
+chunk 128: 933.4 tok/s; chunk 512: 1,118.0 tok/s (+ batched embed; the pre-change tree: ~1,099);
+chunk 1024: 1,180-1,185 tok/s (per-token at 1024 with the same tree: 1,159).
+The launcher's default is chunk 1024.
+Byte-identical log-probabilities (--kld-save/-kld over every scored position) between the
+batched and per-token paths at chunk 1024; `make gfx1100-check` green.
+The handoff's "remove the 1,127 fillBuffer launches (33 ms) from the prefill path" is a
+misidentification: those fillBuffers happen during model load (the streaming-load slab
+memsets and the ~175 H2D copies), never in the timed prefill. They are one-time, 32.6 ms over
+the whole load. Left unchanged.
