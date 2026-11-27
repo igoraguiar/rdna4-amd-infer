@@ -21,6 +21,7 @@ def load(path, name):
     if path not in mods:
         m = p(); call("hipModuleLoad", byref(m), os.fsencode(path)); mods[path] = m
     fn = p(); call("hipModuleGetFunction", byref(fn), mods[path], name.encode()); return fn
+TRW = int(os.environ.get("TRW", "16"))  # rows per workgroup of the engine _tr kernel (8 for -DQ5K_TR_R=1)
 ENG = os.environ.get("ENG", os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../build-gfx1100/ie_kernels.hsaco"))
 PROTO = sys.argv[1]
 start, end = p(), p(); call("hipEventCreate", byref(start)); call("hipEventCreate", byref(end))
@@ -72,7 +73,7 @@ def bench(rows, cols, T):
     if T > 1:
         kt = load(ENG, "ie_gemv_q5kq8_tr4" if T <= 4 else "ie_gemv_q5kq8_tr8")
         pt = [params(w_, s_, dx_, dy, u(rows), u(nb), u(T), nul, nul, u(xs), u(ys), u(0)) for (w_, s_) in cw]
-        def et(): call("hipModuleLaunchKernel", kt, g257((rows + 15) // 16), 1, 1, 256, 1, 1, 0, None, rot(pt)[0], None)
+        def et(): call("hipModuleLaunchKernel", kt, g257((rows + TRW - 1) // TRW), 1, 1, 256, 1, 1, 0, None, rot(pt)[0], None)
         r = run_get(et); assert np.array_equal(r, ref), "engine tr != T=1"
         out["eng_tr"] = timeit(et)
     for mt in (1, 4, 8):

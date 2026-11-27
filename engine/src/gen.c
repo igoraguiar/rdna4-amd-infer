@@ -1840,7 +1840,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
   *n_steps = 0, *n_acc = 0, *n_drafted = 0;
   if (getenv("IE_VERIFY_BENCH")) { /* debug: the time of a verify run of T tokens at P (T = 1 .. 16), a tree of 16 nodes
                                     * (a chain), and the one-token step; then exit */
-    const int reps = 20;
+    const int reps = getenv("IE_VERIFY_BENCH_REPS") ? atoi(getenv("IE_VERIFY_BENCH_REPS")) : 20; /* (long runs: steady clocks) */
     uint8_t cpar[16];
     /* IE_VERIFY_BENCH_TEXT=1: the run holds the last 16 tokens of the text instead of 16 copies of one token (distinct
      * tokens route to more MoE experts, as real drafts do) */
