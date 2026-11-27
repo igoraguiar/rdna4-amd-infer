@@ -511,6 +511,15 @@ static inline float epilogue(float acc, u32 r, const G float *bias, const G floa
  * per step, not once per block. A block past nb loads block t (valid) again
  * and adds 0.0f. The terms are added in block order, as before (and as
  * the CPU backend does). */
+/* GEMV_NT=1: the one-token GEMVs stream their weight words with nontemporal loads */
+#ifndef GEMV_NT
+#define GEMV_NT 1
+#endif
+#if GEMV_NT
+#define GEMV_NTL(p) __builtin_nontemporal_load(p)
+#else
+#define GEMV_NTL(p) (*(p))
+#endif
 #ifndef GEMV_U
 #define GEMV_U 2u
 #endif
@@ -591,7 +600,7 @@ static inline void gemv_q4kq8_rows(u32 g, const G u32 *qw, const G u16 *qs, cons
       for (u32 k = 0; k < GEMV_U; k++) { /* all loads of the step first */
         ok[k] = ie_lane_blk(l, t + k) < nb;
         bk[k] = ok[k] ? ie_lane_blk(l, t + k) : ie_lane_blk(l, t);
-        w4[k] = *(const G u32x4 *)(qw + ie_q4_dst_word(r, bk[k], 0u, nb));
+        w4[k] = GEMV_NTL((const G u32x4 *)(qw + ie_q4_dst_word(r, bk[k], 0u, nb)));
         a0[k] = *(const G u32x4 *)(aw + bk[k] * 8u);
         a1[k] = *(const G u32x4 *)(aw + bk[k] * 8u + 4u);
         sm[k] = smr[bk[k]];
@@ -908,9 +917,9 @@ static inline void gemv_q6kq8_rows(u32 g, const G u32 *qw, const G u16 *qs, cons
       for (u32 k = 0; k < GEMV_U; k++) { /* all loads of the step first */
         ok[k] = ie_lane_blk(l, t + k) < nb;
         const u32 b = ok[k] ? ie_lane_blk(l, t + k) : ie_lane_blk(l, t);
-        w4[k] = *(const G u32x4 *)(qw + ie_q4_dst_word(r, b, 0u, nb));
+        w4[k] = GEMV_NTL((const G u32x4 *)(qw + ie_q4_dst_word(r, b, 0u, nb)));
         const u32 hb = ie_q6k_hw(rows, r, b, 0u, nb);
-        h0[k] = qw[hb], h1[k] = qw[hb + 1u];
+        h0[k] = GEMV_NTL(qw + hb), h1[k] = GEMV_NTL(qw + hb + 1u);
         a0[k] = *(const G u32x4 *)(aw + b * 8u);
         a1[k] = *(const G u32x4 *)(aw + b * 8u + 4u);
         sc[k] = qs[ie_q6k_sc(r, b, nb)];
@@ -1117,8 +1126,8 @@ static inline void gemv_q8q8_rows(u32 g, const G u32 *qw, const G f16 *qs, const
         const u32 b = ok[k] ? ie_lane_blk(l, t + k) : ie_lane_blk(l, t);
         /* two 128-bit loads of the 8 weight words, two of the 8 activation words */
         const G u32 *wp = qw + ie_q8_dst_word(r, b, 0u, nb);
-        w0[k] = *(const G u32x4 *)wp;
-        w1[k] = *(const G u32x4 *)(wp + 4u);
+        w0[k] = GEMV_NTL((const G u32x4 *)wp);
+        w1[k] = GEMV_NTL((const G u32x4 *)(wp + 4u));
         a0[k] = *(const G u32x4 *)(aw + b * 8u);
         a1[k] = *(const G u32x4 *)(aw + b * 8u + 4u);
         sc[k] = (float)qs[ie_q8_dst_scale(r, b, nb)] * da[b];
@@ -6202,8 +6211,8 @@ static inline void gemv_q5kq8_rows(u32 g, const G u32 *qw, const G u16 *qs, cons
       for (u32 k = 0; k < GEMV_U; k++) {
         ok[k] = ie_lane_blk(l, t + k) < nb;
         const u32 b = ok[k] ? ie_lane_blk(l, t + k) : ie_lane_blk(l, t);
-        w4[k] = *(const G u32x4 *)(qw + ie_q4_dst_word(r, b, 0u, nb));
-        hb[k] = hwr[b];
+        w4[k] = GEMV_NTL((const G u32x4 *)(qw + ie_q4_dst_word(r, b, 0u, nb)));
+        hb[k] = GEMV_NTL(hwr + b);
         a0[k] = *(const G u32x4 *)(aw + b * 8u);
         a1[k] = *(const G u32x4 *)(aw + b * 8u + 4u);
         sm[k] = smr[b];
@@ -6251,7 +6260,7 @@ static inline void gemv_iq4xsq8_rows(u32 g, const G u32 *qw, const G u16 *qs, co
       for (u32 k = 0; k < GEMV_U; k++) {
         ok[k] = ie_lane_blk(l, t + k) < nb;
         const u32 b = ok[k] ? ie_lane_blk(l, t + k) : ie_lane_blk(l, t);
-        w4[k] = *(const G u32x4 *)(qw + ie_q4_dst_word(r, b, 0u, nb));
+        w4[k] = GEMV_NTL((const G u32x4 *)(qw + ie_q4_dst_word(r, b, 0u, nb)));
         a0[k] = *(const G u32x4 *)(aw + b * 8u);
         a1[k] = *(const G u32x4 *)(aw + b * 8u + 4u);
         sm[k] = smr[b];
@@ -8504,7 +8513,7 @@ static inline __attribute__((always_inline)) void gemv_iq4xs_tr_run(const u32 MA
       ok[k] = ie_lane_blk(l, t + k) < nb;
       bk[k] = ok[k] ? ie_lane_blk(l, t + k) : ie_lane_blk(l, t);
       for (u32 q = 0; q < IQ4_TR8_R; q++) {
-        w4[k][q] = *(const G u32x4 *)(qw + ie_q4_dst_word(rr[q], bk[k], 0u, nb));
+        w4[k][q] = GEMV_NTL((const G u32x4 *)(qw + ie_q4_dst_word(rr[q], bk[k], 0u, nb)));
         sm[k][q] = smr[q][bk[k]];
         dv[k][q] = (float)ddr[q][(bk[k] >> 3) * 2u];
       }
@@ -8623,8 +8632,8 @@ static inline __attribute__((always_inline)) void gemv_q5k_tr_run(const u32 MAXT
       ok[k] = ie_lane_blk(l, t + k) < nb;
       bk[k] = ok[k] ? ie_lane_blk(l, t + k) : ie_lane_blk(l, t);
       for (u32 q = 0; q < Q5K_TR_R; q++) {
-        w4[k][q] = *(const G u32x4 *)(qw + ie_q4_dst_word(rr[q], bk[k], 0u, nb));
-        hb[k][q] = hwr[q][bk[k]];
+        w4[k][q] = GEMV_NTL((const G u32x4 *)(qw + ie_q4_dst_word(rr[q], bk[k], 0u, nb)));
+        hb[k][q] = GEMV_NTL(hwr[q] + bk[k]);
         sm[k][q] = smr[q][bk[k]];
         dv[k][q] = (float)ddr[q][(bk[k] >> 3) * 2u], mv[k][q] = (float)ddr[q][(bk[k] >> 3) * 2u + 1u];
       }
