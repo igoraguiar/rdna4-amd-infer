@@ -965,19 +965,29 @@ KERNEL ie_gemv_q6kq8(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *
       const float d = (float)((const G f16 *)qs)[ie_q6k_d(rows, r, b, nb)]; \
       s0[q] = d * (float)(int)(signed char)(sc & 255u), s1[q] = d * (float)(int)(signed char)(sc >> 8); \
     } \
-    _Pragma("unroll") for (u32 j = 0; j < QT; j++) { \
-      if (j < T) { /* uniform */ \
-        const G u8 *xj = xq + j * xs; \
-        const G u32 *aw = (const G u32 *)xj; \
-        const u32x4 a0 = *(const G u32x4 *)(aw + b * 8u), a1 = *(const G u32x4 *)(aw + b * 8u + 4u); \
-        const float da = ((const G float *)(xj + 32u * nb))[b]; \
-        const u32 av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w}; \
-        const Mem am = {av}; \
-        _Pragma("unroll") for (u32 q = 0; q < QR; q++) { \
-          const Mem s0m = {sv[q][0]}, s1m = {sv[q][1]}; \
-          const int d0 = (int)ie_q6k_dots_s(s0m, 0u, am, 0u, 0u); /* laws q6k_dots_s, q6k_dots */ \
-          const int d1 = (int)ie_q6k_dots_s(s1m, 0u, am, 0u, 1u); \
-          acc[q][j] = __builtin_fmaf(__builtin_fmaf(s1[q], (float)d1, s0[q] * (float)d0), da, acc[q][j]); \
+    /* in batches of up to 8 tokens: the activation loads first (token min(j, T - 1): no branch, all in flight), \
+     * then the sums in token order with a uniform select (one basic block) */ \
+    _Pragma("unroll") for (u32 j0 = 0; j0 < QT; j0 += 8u) { \
+      if (j0 < T) { \
+        u32x4 a0_[8], a1_[8]; \
+        float da_[8]; \
+        _Pragma("unroll") for (u32 jj = 0; jj < (QT < 8u ? QT : 8u); jj++) { \
+          const G u8 *xj = xq + (j0 + jj < T ? j0 + jj : T - 1u) * xs; \
+          const G u32 *aw = (const G u32 *)xj; \
+          a0_[jj] = *(const G u32x4 *)(aw + b * 8u), a1_[jj] = *(const G u32x4 *)(aw + b * 8u + 4u); \
+          da_[jj] = ((const G float *)(xj + 32u * nb))[b]; \
+        } \
+        _Pragma("unroll") for (u32 jj = 0; jj < (QT < 8u ? QT : 8u); jj++) { \
+          const u32 j = j0 + jj; \
+          const u32 av[8] = {a0_[jj].x, a0_[jj].y, a0_[jj].z, a0_[jj].w, a1_[jj].x, a1_[jj].y, a1_[jj].z, a1_[jj].w}; \
+          const Mem am = {av}; \
+          _Pragma("unroll") for (u32 q = 0; q < QR; q++) { \
+            const Mem s0m = {sv[q][0]}, s1m = {sv[q][1]}; \
+            const int d0 = (int)ie_q6k_dots_s(s0m, 0u, am, 0u, 0u); /* laws q6k_dots_s, q6k_dots */ \
+            const int d1 = (int)ie_q6k_dots_s(s1m, 0u, am, 0u, 1u); \
+            const float nv_ = __builtin_fmaf(__builtin_fmaf(s1[q], (float)d1, s0[q] * (float)d0), da_[jj], acc[q][j]); \
+            acc[q][j] = j < T ? nv_ : acc[q][j]; \
+          } \
         } \
       } \
     } \
@@ -8421,7 +8431,13 @@ TR9_KERNEL(ie_gemv_raw_iq3s_tr9, IE_RQ_IQ3_S)
  * the same fma per row and token, so the sums are bitwise the same), with each token's activation loads shared by the
  * wave's two rows, the table-mapped weight words made once per row and block, and lane t finishing token t (as
  * gemv_raw_tr8_run). rows / 16 workgroups; src/hip.c launches it from the _tr arguments (IE_IQ4_TR8=0: ie_gemv_iq4xsq8_tr). */
+/* TR_TB: tokens whose activation loads a _tr_run step issues together (-DTR_TB=N at build time; 8 measured best) */
+#ifndef TR_TB
+#define TR_TB 8u
+#endif
+#ifndef IQ4_TR8_R
 #define IQ4_TR8_R 2u
+#endif
 #define IQ4_TR8_T 9u
 #define IQ4_TR16_T 16u
 static inline __attribute__((always_inline)) void gemv_iq4xs_tr_run(const u32 MAXT, const G u32 *qw, const G u16 *qs,
@@ -8431,6 +8447,7 @@ static inline __attribute__((always_inline)) void gemv_iq4xs_tr_run(const u32 MA
 #pragma clang fp contract(off)
   const u32 r0 = ie_gemv_row(wgid(), (u32)__builtin_amdgcn_readfirstlane(tid() >> 5)) * IQ4_TR8_R, l = lane();
   if (r0 >= rows || T == 0u) return;
+  const u32 TRB = MAXT < TR_TB ? MAXT : TR_TB; /* tokens per batch of activation loads */
   const G u16 *smr[IQ4_TR8_R];
   const G f16 *ddr[IQ4_TR8_R];
   u32 rr[IQ4_TR8_R];
@@ -8470,19 +8487,33 @@ static inline __attribute__((always_inline)) void gemv_iq4xs_tr_run(const u32 MA
         }
         sc[q] = dv[k][q] * (float)((int)(sm[k][q] & 63u) - 32);
       }
+      /* as gemv_q5k_tr_run: the activation loads of up to TR_TB tokens first, then the sums */
 #pragma clang loop unroll(full)
-      for (u32 j = 0; j < MAXT; j++) {
-        if (j < T) { /* uniform */
+      for (u32 j0 = 0; j0 < MAXT; j0 += TRB) {
+        if (j0 < T) { /* uniform */
+        u32x4 a0[TR_TB], a1[TR_TB];
+        float da[TR_TB];
+#pragma clang loop unroll(full)
+        for (u32 jj = 0; jj < TRB; jj++) {
+          const u32 j = j0 + jj < T ? j0 + jj : T - 1u;
           const G u8 *xj = xq + (unsigned long)j * xs;
           const G u32 *aw = (const G u32 *)xj;
-          const u32x4 a0 = *(const G u32x4 *)(aw + b * 8u), a1 = *(const G u32x4 *)(aw + b * 8u + 4u);
-          const float da = ((const G float *)(xj + 32u * nb))[b];
-          const u32 av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-          for (u32 q = 0; q < IQ4_TR8_R; q++) {
-            u32 d = 0u; /* as ie_iq4_dot */
-            for (u32 w = 0; w < 4u; w++) d = ie_dot4_ss(ie_dot4_ss(d, wm[q][2u * w], av[w]), wm[q][2u * w + 1u], av[4u + w]);
-            acc[q][j] = __builtin_fmaf(sc[q] * (float)(int)d, da, acc[q][j]);
+          a0[jj] = *(const G u32x4 *)(aw + b * 8u), a1[jj] = *(const G u32x4 *)(aw + b * 8u + 4u);
+          da[jj] = ((const G float *)(xj + 32u * nb))[b];
+        }
+#pragma clang loop unroll(full)
+        for (u32 jj = 0; jj < TRB; jj++) {
+          const u32 j = j0 + jj;
+          { /* no branch per token: as gemv_q5k_tr_run */
+            const u32 av[8] = {a0[jj].x, a0[jj].y, a0[jj].z, a0[jj].w, a1[jj].x, a1[jj].y, a1[jj].z, a1[jj].w};
+            for (u32 q = 0; q < IQ4_TR8_R; q++) {
+              u32 d = 0u; /* as ie_iq4_dot */
+              for (u32 w = 0; w < 4u; w++) d = ie_dot4_ss(ie_dot4_ss(d, wm[q][2u * w], av[w]), wm[q][2u * w + 1u], av[4u + w]);
+              const float nv = __builtin_fmaf(sc[q] * (float)(int)d, da[jj], acc[q][j]);
+              acc[q][j] = j < T ? nv : acc[q][j]; /* uniform select */
+            }
           }
+        }
         }
       }
     }
@@ -8523,7 +8554,9 @@ KERNEL ie_gemv_iq4xsq8_tr16(const G u32 *qw, const G u16 *qs, const G u8 *xq, G 
 /* MAT_Q5K for 2 to 16 tokens, 2 rows per wave: the weights are read once; per (row, token) the blocks per lane and
  * the two fmas are those of gemv_q5kq8_rows in the same order (bitwise equal). As gemv_iq4xs_tr_run, plus the
  * high-bit word of each block and the min term. rows / 16 workgroups. */
+#ifndef Q5K_TR_R
 #define Q5K_TR_R 2u
+#endif
 static inline __attribute__((always_inline)) void gemv_q5k_tr_run(const u32 MAXT, const G u32 *qw, const G u16 *qs,
                                                                   const G u8 *xq, G float *y, u32 rows, u32 nb, u32 T,
                                                                   const G float *bias, const G float *res, u32 xs,
@@ -8531,6 +8564,7 @@ static inline __attribute__((always_inline)) void gemv_q5k_tr_run(const u32 MAXT
 #pragma clang fp contract(off)
   const u32 r0 = ie_gemv_row(wgid(), (u32)__builtin_amdgcn_readfirstlane(tid() >> 5)) * Q5K_TR_R, l = lane();
   if (r0 >= rows || T == 0u) return;
+  const u32 TRB = MAXT < TR_TB ? MAXT : TR_TB; /* tokens per batch of activation loads */
   const G u16 *smr[Q5K_TR_R];
   const G f16 *ddr[Q5K_TR_R];
   const G u32 *hwr[Q5K_TR_R];
@@ -8574,20 +8608,37 @@ static inline __attribute__((always_inline)) void gemv_q5k_tr_run(const u32 MAXT
         sc[q] = dv[k][q] * (float)(sm[k][q] & 63u);
         mm[q] = mv[k][q] * (float)(sm[k][q] >> 8);
       }
+      /* the activation loads of up to TR_TB tokens first (token min(j, T - 1): no branch, so the loads are all in
+       * flight before the first dot product), then the sums of the tokens j < T in token order */
 #pragma clang loop unroll(full)
-      for (u32 j = 0; j < MAXT; j++) {
-        if (j < T) { /* uniform */
+      for (u32 j0 = 0; j0 < MAXT; j0 += TRB) {
+        if (j0 < T) { /* uniform */
+        u32x4 a0[TR_TB], a1[TR_TB];
+        u32 as[TR_TB];
+        float da[TR_TB];
+#pragma clang loop unroll(full)
+        for (u32 jj = 0; jj < TRB; jj++) {
+          const u32 j = j0 + jj < T ? j0 + jj : T - 1u;
           const G u8 *xj = xq + (unsigned long)j * xs;
           const G u32 *aw = (const G u32 *)xj;
-          const u32x4 a0 = *(const G u32x4 *)(aw + b * 8u), a1 = *(const G u32x4 *)(aw + b * 8u + 4u);
-          const float da = ((const G float *)(xj + 32u * nb))[b];
-          const float x = da * (float)(int)((const G u32 *)(xj + 36u * nb))[b];
-          const u32 av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-          for (u32 q = 0; q < Q5K_TR_R; q++) {
-            u32 d = 0u;
-            for (u32 w = 0; w < 4u; w++) d = ie_dot4_us(ie_dot4_us(d, wm[q][2u * w], av[w]), wm[q][2u * w + 1u], av[4u + w]);
-            acc[q][j] = __builtin_fmaf(-mm[q], x, __builtin_fmaf(sc[q] * (float)(int)d, da, acc[q][j]));
+          a0[jj] = *(const G u32x4 *)(aw + b * 8u), a1[jj] = *(const G u32x4 *)(aw + b * 8u + 4u);
+          da[jj] = ((const G float *)(xj + 32u * nb))[b];
+          as[jj] = ((const G u32 *)(xj + 36u * nb))[b];
+        }
+#pragma clang loop unroll(full)
+        for (u32 jj = 0; jj < TRB; jj++) {
+          const u32 j = j0 + jj;
+          { /* no branch per token (TR_NOBR): one basic block, so the dot chains of all tokens interleave */
+            const float x = da[jj] * (float)(int)as[jj];
+            const u32 av[8] = {a0[jj].x, a0[jj].y, a0[jj].z, a0[jj].w, a1[jj].x, a1[jj].y, a1[jj].z, a1[jj].w};
+            for (u32 q = 0; q < Q5K_TR_R; q++) {
+              u32 d = 0u;
+              for (u32 w = 0; w < 4u; w++) d = ie_dot4_us(ie_dot4_us(d, wm[q][2u * w], av[w]), wm[q][2u * w + 1u], av[4u + w]);
+              const float nv = __builtin_fmaf(-mm[q], x, __builtin_fmaf(sc[q] * (float)(int)d, da[jj], acc[q][j]));
+              acc[q][j] = j < T ? nv : acc[q][j]; /* uniform select */
+            }
           }
+        }
         }
       }
     }

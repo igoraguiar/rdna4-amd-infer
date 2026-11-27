@@ -2781,7 +2781,8 @@ static int fuse_norm(gb *B, const vec *nv, uint32_t n, const char *name, int qua
    * (Qwen2.5-1.5B: 2.94 vs 2.81 ms/token). IE_NORM_FUSE=1 selects it. */
   const char *nf = getenv("IE_NORM_FUSE");
   const int k = g->ops[g->n_ops - 1].kind;
-  const int gemv = k == OP_GEMV_Q4 || k == OP_GEMV_Q4K || k == OP_GEMV_Q6K || k == OP_GEMV_F32 || k == OP_GEMV_Q8;
+  const int gemv = k == OP_GEMV_Q4 || k == OP_GEMV_Q4K || k == OP_GEMV_Q6K || k == OP_GEMV_F32 || k == OP_GEMV_Q8 ||
+                   k == OP_GEMV_Q5K || k == OP_GEMV_IQ4XS;
   if (!(nf && nf[0] == '1') || !gemv) {
     int x = last_out(g), out = new_buf(g, name, n * 4);
     op *o = emit(B, OP_RMSNORM, x, out, -1);

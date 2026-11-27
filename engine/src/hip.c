@@ -3990,6 +3990,19 @@ static int raw_kernel_tr4(u32 type) {
  * MiMo-9B verify run at 55 tokens (ms, before -> after; the old 4 + 2 split of 6 tokens read the weights twice):
  * T 2 11.9 -> 10.9, 4 12.9 -> 11.6, 6 16.5 -> 12.2, 7 14.9 -> 12.7, 11 16.2 -> 14.5, 12 16.5 -> 14.7, 16 17.7 -> 17.3. */
 #define TS16_MIN 14u
+/* rows per wave of ie_gemv_q5kq8_tr* and ie_gemv_iq4xsq8_tr8/16 (the kernels' Q5K_TR_R / IQ4_TR8_R; IE_TR_ROWS: a
+ * module built with other values) */
+static u32 tr_rows(void) {
+  static int v = -1;
+  if (v < 0) v = getenv("IE_TR_ROWS") ? atoi(getenv("IE_TR_ROWS")) : 2;
+  return (u32)v;
+}
+/* the fewest tokens for ie_gemv_iq4xsq8_tr8 (IE_IQ4_TR8_MIN; below: ie_gemv_iq4xsq8_tr) */
+static u32 iq4_tr8_min(void) {
+  static int v = -1;
+  if (v < 0) v = getenv("IE_IQ4_TR8_MIN") ? atoi(getenv("IE_IQ4_TR8_MIN")) : 4;
+  return (u32)v;
+}
 static int ts16_mode(const gpu_backend *b) {
   static int v = -1;
   if (v < 0) v = getenv("IE_TS16") ? atoi(getenv("IE_TS16")) : 4;
@@ -3997,7 +4010,7 @@ static int ts16_mode(const gpu_backend *b) {
 }
 static u32 ts2_min(void) {
   static int v = -1;
-  if (v < 0) v = getenv("IE_TS2_MIN") ? atoi(getenv("IE_TS2_MIN")) : 2;
+  if (v < 0) v = getenv("IE_TS2_MIN") ? atoi(getenv("IE_TS2_MIN")) : 5;
   return (u32)v;
 }
 static u32 ts16_min(void) {
@@ -4775,6 +4788,28 @@ static int embed_batch_on(void) {
   return on;
 }
 
+/* The RMSNorm of T rows (OP_RMSNORM, and the norm of a GEMV with a fused norm run on several tokens):
+ * y = x / rms(x) * w (Bout may be NULL), Q: its Q8 form (or NULL). distinct: x and Bout are different buffers. */
+static void norm_launch(gpu_backend *b, void *A, void *w0, void *Bout, u32 n, float eps, void *Q, u32 xs, u32 ys, u32 qs,
+            u32 T, int distinct) {
+  void *args[] = {&A, &w0, &Bout, &n, &eps, &Q, &xs, &ys, &qs};
+  static int nmt = -1;
+  if (nmt < 0) nmt = !(getenv("IE_NORM_MT") && getenv("IE_NORM_MT")[0] == '0');
+  static int ntmin = -1; /* IE_NORM_T_MIN: the fewest tokens for one workgroup per token (fallback when IE_NORM_MT=0) */
+  if (ntmin < 0) ntmin = getenv("IE_NORM_T_MIN") ? atoi(getenv("IE_NORM_T_MIN")) : 9;
+  if (T >= 1u && nmt && b->k[K_INK_RMSNORM_MT] && mk_ok_k(K_INK_RMSNORM_MT) && (n & 31u) == 0u && n >= 32u &&
+      ((uintptr_t)A & 15u) == 0u && (T == 1u || (xs & 15u) == 0u) && ((uintptr_t)w0 & 15u) == 0u &&
+      (!Bout || (((uintptr_t)Bout & 15u) == 0u && (T == 1u || (ys & 15u) == 0u))))
+    launch_t(b, K_INK_RMSNORM_MT, 1u, T, args);
+  else if (T >= 1u && nmt && b->has_norm_mt && !mk.rec && (n & 31u) == 0u && ((uintptr_t)A & 15u) == 0u &&
+      (T == 1u || (xs & 15u) == 0u) && ((uintptr_t)w0 & 15u) == 0u &&
+      (!Bout || (distinct && ((uintptr_t)Bout & 15u) == 0u && (T == 1u || (ys & 15u) == 0u))))
+    launch_t(b, K_RMSNORM_MT, (n + 1023u) / 1024u, T, args);
+  else if ((int)T >= ntmin) launch_t(b, K_RMSNORM_T, 1u, T, args); /* many tokens: one workgroup per token */
+  else if (normf_on()) launch_t(b, K_RMSNORM_F, (n + 255u) / 256u, T, args); /* the same, every load in flight */
+  else launch_t(b, K_RMSNORM, (n + 255u) / 256u, T, args); /* one block of 32 per wave */
+}
+
 static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T, u32 slot, u32 wfrom) {
   const model *m = b->m;
   const graph *g = b->g;
@@ -4790,6 +4825,11 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
     void *NY = TP(o->nout, 0);
     void *NQ = TP(o->nq, 0);
     float eps = m->eps;
+    /* a GEMV with a fused norm (IE_NORM_FUSE) run on several tokens: the GEMM, then the norm as its own launch */
+    const int post_norm = T > 1u && NW &&
+                          (o->kind == OP_GEMV_Q4K || o->kind == OP_GEMV_Q6K || o->kind == OP_GEMV_Q8 ||
+                           o->kind == OP_GEMV_Q5K || o->kind == OP_GEMV_IQ4XS);
+    if (post_norm) NW = NULL;
     void *w0 = b->d[i].w0, *w1 = b->d[i].w1, *bias = b->d[i].bias;
     void *Q = TP(o->qo, 0);
     void *R = TP(o->res, 0);
@@ -4821,22 +4861,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
       case OP_RMSNORM: {
         u32 xs = g->bufs[o->a].stride, ys = g->bufs[o->b].stride, qs = o->qo >= 0 ? g->bufs[o->qo].stride : 0u;
         void *Bout = (o->dead_b && Q && !mk.rec && deadb_on()) ? NULL : B;
-        void *args[] = {&A, &w0, &Bout, &n, &eps, &Q, &xs, &ys, &qs};
-        static int nmt = -1;
-        if (nmt < 0) nmt = !(getenv("IE_NORM_MT") && getenv("IE_NORM_MT")[0] == '0');
-        static int ntmin = -1; /* IE_NORM_T_MIN: the fewest tokens for one workgroup per token (fallback when IE_NORM_MT=0) */
-        if (ntmin < 0) ntmin = getenv("IE_NORM_T_MIN") ? atoi(getenv("IE_NORM_T_MIN")) : 9;
-        if (T >= 1u && nmt && b->k[K_INK_RMSNORM_MT] && mk_ok_k(K_INK_RMSNORM_MT) && (n & 31u) == 0u && n >= 32u &&
-            ((uintptr_t)A & 15u) == 0u && (T == 1u || (xs & 15u) == 0u) && ((uintptr_t)w0 & 15u) == 0u &&
-            (!Bout || (((uintptr_t)Bout & 15u) == 0u && (T == 1u || (ys & 15u) == 0u))))
-          launch_t(b, K_INK_RMSNORM_MT, 1u, T, args);
-        else if (T >= 1u && nmt && b->has_norm_mt && !mk.rec && (n & 31u) == 0u && ((uintptr_t)A & 15u) == 0u &&
-            (T == 1u || (xs & 15u) == 0u) && ((uintptr_t)w0 & 15u) == 0u &&
-            (!Bout || (o->a != o->b && ((uintptr_t)Bout & 15u) == 0u && (T == 1u || (ys & 15u) == 0u))))
-          launch_t(b, K_RMSNORM_MT, (n + 1023u) / 1024u, T, args);
-        else if ((int)T >= ntmin) launch_t(b, K_RMSNORM_T, 1u, T, args); /* many tokens: one workgroup per token */
-        else if (normf_on()) launch_t(b, K_RMSNORM_F, (n + 255u) / 256u, T, args); /* the same, every load in flight */
-        else launch_t(b, K_RMSNORM, (n + 255u) / 256u, T, args); /* one block of 32 per wave */
+        norm_launch(b, A, w0, Bout, n, eps, Q, xs, ys, qs, T, o->a != o->b);
         break;
       }
       case OP_QUANT: {
@@ -5262,10 +5287,10 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             void *Rt = R ? (void *)((uint8_t *)R + (size_t)t0 * rs) : NULL;
             void *ta[] = {&w0, &w1, &At, &Bt, &rows, &nb, &TT, &bias, &Rt, &xs, &ys, &rs};
             if (TT >= 10u && TT <= 16u && b->has_iq4tr16 && iq4_tr8_on() && !mk.rec) {
-              const u32 g16 = (rows + 15u) / 16u;
+              const u32 g16 = (rows + 8u * tr_rows() - 1u) / (8u * tr_rows());
               launch(b, K_GEMV_IQ4XS_TR16, g16 >= 253u && g16 <= 256u ? 257u : g16, ta);
-            } else if (TT >= 5u && TT <= TR8_TMAX && b->has_iq4tr8 && iq4_tr8_on() && !mk.rec) {
-              const u32 g16 = (rows + 15u) / 16u;
+            } else if (TT >= iq4_tr8_min() && TT <= TR8_TMAX && b->has_iq4tr8 && iq4_tr8_on() && !mk.rec) {
+              const u32 g16 = (rows + 8u * tr_rows() - 1u) / (8u * tr_rows());
               launch(b, K_GEMV_IQ4XS_TR8, g16 >= 253u && g16 <= 256u ? 257u : g16, ta); /* as gemv_groups */
             } else launch(b, K_GEMV_IQ4XS_TR, gemv_groups(rows), ta);
             t0 += TT;
@@ -5277,7 +5302,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         if (T > 1u && T <= 16u && o->kind == OP_GEMV_Q5K && b->m->arch != ARCH_FLINT && q5tr && b->has_q5ktr && !mk.rec && !NW) {
           u32 xs = g->bufs[o->a].stride, ys = g->bufs[o->b].stride, rs = o->res >= 0 ? g->bufs[o->res].stride : 0u;
           void *ta[] = {&w0, &w1, &A, &B, &rows, &nb, &T, &bias, &R, &xs, &ys, &rs};
-          const u32 g16 = (rows + 15u) / 16u;
+          const u32 g16 = (rows + 8u * tr_rows() - 1u) / (8u * tr_rows());
           launch(b, T <= 4u ? K_GEMV_Q5K_TR4 : T <= 8u ? K_GEMV_Q5K_TR8 : K_GEMV_Q5K_TR16, g16 >= 253u && g16 <= 256u ? 257u : g16, ta);
           break;
         }
@@ -6743,6 +6768,9 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         break;
       }
     }
+    if (post_norm)
+      norm_launch(b, B, b->d[i].nw, NY, o->w->rows, eps, NQ, g->bufs[o->b].stride, g->bufs[o->nout].stride,
+                  o->nq >= 0 ? g->bufs[o->nq].stride : 0u, T, 1);
   }
 }
 
@@ -9339,7 +9367,7 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
                                  k == OP_REL_ATTN || k == OP_LOGIT_CAP)
                               :
                     k == OP_GDN || ((k == OP_GEMV_Q8 || k == OP_GEMV_Q4K || k == OP_GEMV_Q6K || k == OP_GEMV_F32 || k == OP_GEMV_RAW || k == OP_GEMV_IQ4XS) && !nobatch) ||
-                    (k == OP_GEMV_Q5K && !nobatch && !g->ops[i].v && !b->d[i].nw) /* no bias or fused norm in its batch path */ || k == OP_RMSNORM || k == OP_QUANT || k == OP_SWIGLU ||
+                    (k == OP_GEMV_Q5K && !nobatch && !g->ops[i].v) /* no bias in its batch path (a fused norm: post_norm) */ || k == OP_RMSNORM || k == OP_QUANT || k == OP_SWIGLU ||
                     k == OP_QKN_ROPE_KV || k == OP_COPY || k == OP_DF_CONV || k == OP_DF_QKV || k == OP_DF_ATTN || (k == OP_ATTN && (int)T >= gmin) /* the fast (not bitwise) prefill path */
                     || (k == OP_ATTN && b->attn_split && T <= b->at_tmax && b->at_part); /* verify: ie_attn_split_t (bitwise) */
     if (all) launch_op(b, i, 0, toks[0], pos, T, slot, wfrom);
