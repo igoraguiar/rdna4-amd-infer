@@ -236,6 +236,9 @@ are too small), so check A2 against `IE_GEMM_A2=0` on the real model with the KL
   wrong. Pass `ROCM_PATH=` explicitly and check that `$ROCM_PATH/bin/amdclang` exists.
 - **`cannot open build/ie_kernels.hsaco`:** `ie-run` and `ie-serve` default to the RDNA4 module path.
   Pass `--hsaco engine/build-gfx1100/ie_kernels.hsaco` (the launcher does this for you).
+- **Kernel ABI error at startup.** The diagnostic names the loaded `.hsaco` and the version the host expects.
+  Rebuild the named module and the host from the same sources. For example, `make -C engine gfx1100-q8`
+  rebuilds the host, base module and Q8 sibling. Use `gfx1100-q4` or `gfx1100-q5` for those formats.
 - **Numbers far from the tables:** check that the GPU is idle (`amd-smi` or `rocm-smi --showuse`) and that
   the launcher environment (4.1) is set. Without `IE_Q5K_NATIVE=1`, the log shows `weights 21580 MB`
   instead of `16989 MB`.

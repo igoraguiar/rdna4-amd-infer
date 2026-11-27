@@ -24,8 +24,19 @@ LD_LIBRARY_PATH=/opt/rocm/lib OPENBLAS_NUM_THREADS=1 python3 tools/attn_pf_bench
   --kernels fa2,pl --check --check-causal --dist peaked --nogate
 ```
 
-The next independent item in the list is the kernel module version check. The next speed item is native WMMA for
-quantized decode.
+## Follow-up on kernel module compatibility
+
+Step 2 is implemented. The host reads `ie_kernel_abi_version` from each inference module at load time. ABI 1 covers
+the base and KV variants, megakernels, Saluki, Inkling and vision. An unversioned or incompatible module stops startup
+with the selected path, the expected ABI and rebuild guidance. Bump `IE_KERNEL_ABI_VERSION` in
+`engine/core/ie_kernel_abi.h` when changing an existing launch signature, shared layout or megakernel call table
+incompatibly.
+
+On gfx1100, FP16, FP32, Q8, Q4 and Q5 all completed a tiny Qwen35 decode. The host rejected an older unversioned
+module and an ABI-0 fixture. The optional Saluki (explicit and automatic), Inkling, megakernel and vision loaders
+also rejected the ABI-0 fixture. All nine gfx1201 auxiliary modules cross-built and exported the four-byte ABI symbol.
+
+The next recommendation is step 3, native WMMA for quantized decode.
 
 ## Original handoff
 

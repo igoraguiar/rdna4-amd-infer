@@ -3,6 +3,7 @@
  * All kernels launch with 256 threads per workgroup (8 waves of 32). */
 #include <stdbool.h>
 #include <stdint.h>
+#include "../core/ie_kernel_abi.h"
 
 #define G __attribute__((address_space(1)))
 #define LDS __attribute__((address_space(3), loader_uninitialized))

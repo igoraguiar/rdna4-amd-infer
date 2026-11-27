@@ -10,6 +10,7 @@
 #include <time.h>
 
 #include "../core/ie_core.h"
+#include "../core/ie_kernel_abi.h"
 #include "backend.h"
 #include "common.h"
 uint32_t spec_verify_max(void); /* src/gen.c */
@@ -55,6 +56,7 @@ static struct {
   hipError_t (*ModuleLoad)(hipModule_t *, const char *);
   hipError_t (*ModuleLoadData)(hipModule_t *, const void *);
   hipError_t (*ModuleUnload)(hipModule_t);
+  hipError_t (*ModuleGetGlobal)(void **, size_t *, hipModule_t, const char *);
   hipError_t (*ModuleGetFunction)(hipFunction_t *, hipModule_t, const char *);
   hipError_t (*ModuleLaunchKernel)(hipFunction_t, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
                                    unsigned, hipStream_t, void **, void **);
@@ -212,6 +214,7 @@ static void hip_load(void) {
   SYM(ModuleLoad, "hipModuleLoad");
   SYM(ModuleLoadData, "hipModuleLoadData");
   SYM(ModuleUnload, "hipModuleUnload");
+  SYM(ModuleGetGlobal, "hipModuleGetGlobal");
   SYM(ModuleGetFunction, "hipModuleGetFunction");
   SYM(ModuleLaunchKernel, "hipModuleLaunchKernel");
   SYM(DeviceSynchronize, "hipDeviceSynchronize");
@@ -258,6 +261,28 @@ static hipError_t ie_event_create_notiming(hipEvent_t *ev) {
   if (nt < 0) nt = !(getenv("IE_EVENT_NOTIMING") && getenv("IE_EVENT_NOTIMING")[0] == '0');
   if (nt && H.EventCreateWithFlags) return H.EventCreateWithFlags(ev, IE_HIP_EVENT_DISABLE_TIMING);
   return H.EventCreate(ev);
+}
+
+/* Optional modules may be absent. A successfully loaded module must match the
+ * host ABI before any of its kernel entry points are used. */
+static hipError_t load_kernel_module(hipModule_t *mod, const char *path, const void *image) {
+  hipError_t err = image ? H.ModuleLoadData(mod, image) : H.ModuleLoad(mod, path);
+  if (err) return err;
+  void *ptr = NULL;
+  size_t bytes = 0;
+  uint32_t version = 0;
+  err = H.ModuleGetGlobal(&ptr, &bytes, *mod, "ie_kernel_abi_version");
+  if (err)
+    ie_die("GPU backend: %s has no kernel ABI version (host expects %u, HIP: %s). Rebuild the module from the host sources.",
+           path, IE_KERNEL_ABI_VERSION, H.GetErrorString(err));
+  if (bytes != sizeof version)
+    ie_die("GPU backend: %s has an invalid kernel ABI version field (%zu bytes, expected %zu). Rebuild the module.",
+           path, bytes, sizeof version);
+  HIP(H.Memcpy(&version, ptr, sizeof version, hipMemcpyDeviceToHost));
+  if (version != IE_KERNEL_ABI_VERSION)
+    ie_die("GPU backend: %s has kernel ABI %u, host expects %u. Rebuild the module from the host sources.",
+           path, version, IE_KERNEL_ABI_VERSION);
+  return 0;
 }
 
 /* Kernels of ie_kernels.hsaco. */
@@ -2520,7 +2545,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
   b->live_hbuf = -1;
   b->q16_ready_op = -1;
   b->ds.frnn_prev_valid = 0;
-  HIP(H.ModuleLoadData(&b->mod, img));
+  HIP(load_kernel_module(&b->mod, hsaco, img));
   for (int i = 0; i < K_SALUKI_LORA_B; i++) {
     if (i == K_ATTN_LONG) { /* optional: a code object without it keeps the older attention kernels; heads of 128: ie_attn_long128 */
       b->has_long = H.ModuleGetFunction(&b->k[i], b->mod, m->hd == 128u ? "ie_attn_long128" : kname[i]) == 0;
@@ -2743,7 +2768,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
   }
   if (saluki_path && *saluki_path && strcmp(saluki_path, "0") &&
       ((mask_lo & saluki_all_lo) | (mask_hi & saluki_all_hi))) {
-    if (H.ModuleLoad(&b->saluki_mod, saluki_path) == 0) {
+    if (load_kernel_module(&b->saluki_mod, saluki_path, NULL) == 0) {
       for (int i = K_SALUKI_LORA_B; i < K_SALUKI_END; i++) {
         u32 b_idx;
         if (i < K_SALUKI_RQ128_Q2K) b_idx = (u32)(i - K_SALUKI_LORA_B);
@@ -2783,7 +2808,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     } else {
       tk_path = "ie_saluki_kernels.hsaco";
     }
-    if (tk_path && !b->saluki_mod && H.ModuleLoad(&b->saluki_mod, tk_path) != 0) b->saluki_mod = NULL;
+    if (tk_path && !b->saluki_mod && load_kernel_module(&b->saluki_mod, tk_path, NULL) != 0) b->saluki_mod = NULL;
     if (b->saluki_mod) {
       hipFunction_t fn;
       if (H.ModuleGetFunction(&fn, b->saluki_mod, kname[K_SALUKI_TOPK_R11]) == 0) {
@@ -2856,7 +2881,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       }
     }
     if (ink_path && (ink_mask | ink_mask2 | ink_mask3)) {
-      if (H.ModuleLoad(&b->inkling_mod, ink_path) == 0) {
+      if (load_kernel_module(&b->inkling_mod, ink_path, NULL) == 0) {
         for (int i = K_INK_REL_ATTN_PF; i < K_N; i++) {
           const u32 bi = (u32)ink_bit[i - K_INK_REL_ATTN_PF];
           const int bit_on = (bi < 64u)  ? (((ink_mask  >> bi) & 1ULL) != 0ULL)
@@ -3049,7 +3074,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       char *mi = malloc((size_t)ms);
       if (fread(mi, 1, (size_t)ms, mf) != (size_t)ms) ie_die("cannot read %s", path);
       fclose(mf);
-      HIP(H.ModuleLoadData(&mk.mod[st], mi));
+      HIP(load_kernel_module(&mk.mod[st], path, mi));
       free(mi), free(path);
       HIP(H.ModuleGetFunction(&mk.f[st], mk.mod[st], "ie_mk"));
     }
@@ -12581,7 +12606,7 @@ void *gpu_vis_load_mod(const char *path) {
   if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return NULL; }
   fclose(f);
   hipModule_t mod = NULL;
-  hipError_t e = H.ModuleLoadData(&mod, buf);
+  hipError_t e = load_kernel_module(&mod, path, buf);
   free(buf);
   return e == 0 ? (void *)mod : NULL;
 }

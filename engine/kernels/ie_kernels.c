@@ -12,6 +12,7 @@
  * flat work group size 256 is written into the IR by the Makefile (clang 18
  * does not accept amdgpu_flat_work_group_size in C). */
 #include "../core/ie_core.h"
+#include "../core/ie_kernel_abi.h"
 #include "../core/ie_ext.h"
 #include "ie_wmma_gfx11.inc"
 #if defined(__gfx1100__) /* native gfx11 WMMA: C element v of lane half h is row 2 v + h; A and B fragments replicated */

@@ -20,7 +20,8 @@ B = build
 ROCM_PATH ?= $(or $(patsubst %/bin/amdclang,%,$(firstword $(wildcard /opt/rocm/core/bin/amdclang /opt/rocm/bin/amdclang))),/opt/rocm)
 ENGINE_SRC = src/common.c src/gguf.c src/model.c src/plan.c src/cpu.c src/hip.c src/gen.c prof/sm_profiler.c
 SRC = $(ENGINE_SRC) src/main.c
-HDR = src/common.h src/gguf.h src/model.h src/backend.h src/gen.h src/q3k.h core/ie_core.h core/ie_ext.h src/iq3s_grid.h $(B)/ie_mk_gen.h prof/sm_profiler.h
+KERNEL_HDR = core/ie_core.h core/ie_kernel_abi.h
+HDR = src/common.h src/gguf.h src/model.h src/backend.h src/gen.h src/q3k.h $(KERNEL_HDR) core/ie_ext.h src/iq3s_grid.h $(B)/ie_mk_gen.h prof/sm_profiler.h
 CFLAGS += -I$(B)
 
 all: $(B)/ie-run $(B)/ie-serve $(B)/smp_demo $(B)/smp_demo.hsaco $(B)/ie_kernels.hsaco $(B)/ie_kernels_q8.hsaco $(B)/ie_kernels_q4.hsaco $(B)/ie_kernels_q5.hsaco $(B)/ie_inkling_kernels.hsaco $(B)/ie_saluki_kernels.hsaco $(B)/ie_vision_kernels.hsaco $(B)/ie_mk.hsaco $(B)/ie_mk_mtp.hsaco $(B)/ie_mk_flint.hsaco $(B)/ie_mk_flintl.hsaco $(B)/ie_mk_inkling.hsaco $(B)/ie_mk_inkling_ver.hsaco
@@ -62,7 +63,7 @@ tokcheck: $(B)/tok_check
 # GPU kernels: C -> LLVM IR. clang 18 does not accept the attribute
 # amdgpu_flat_work_group_size in C, so the IR gets
 # "amdgpu-flat-work-group-size"="256,256" (all kernels run with 256 threads).
-$(B)/ie_kernels.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) core/ie_core.h | $(B)
+$(B)/ie_kernels.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(KERNEL_HDR) | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -S -emit-llvm -o $@.tmp $<
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
@@ -73,13 +74,13 @@ $(B)/ie_kernels.o: $(B)/ie_kernels.ll
 $(B)/ie_kernels.hsaco: $(B)/ie_kernels.o
 	$(GPU_LD) -shared -o $@ $<
 
-$(B)/ie_kernels_q8.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) core/ie_core.h | $(B)
+$(B)/ie_kernels_q8.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(KERNEL_HDR) | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -DIE_KV_Q8 -I$(B) -S -emit-llvm -o $@.tmp $<
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
 
 # FP32 KV reference module for CPU/GPU numerical comparisons.
-$(B)/ie_kernels_f32.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) core/ie_core.h | $(B)
+$(B)/ie_kernels_f32.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(KERNEL_HDR) | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -DIE_KV_F32 -I$(B) -S -emit-llvm -o $@.tmp $<
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
@@ -90,28 +91,28 @@ $(B)/ie_kernels_f32.o: $(B)/ie_kernels_f32.ll
 $(B)/ie_kernels_f32.hsaco: $(B)/ie_kernels_f32.o
 	$(GPU_LD) -shared -o $@ $<
 
-$(B)/ie_kernels_q4.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) core/ie_core.h | $(B)
+$(B)/ie_kernels_q4.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(KERNEL_HDR) | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -DIE_KV_Q4 -I$(B) -S -emit-llvm -o $@.tmp $<
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
 
 # Q5_1 KV cache: the 4-bit build plus the fifth bits (IE_KV_Q5=1 picks it)
-$(B)/ie_kernels_q5.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) core/ie_core.h | $(B)
+$(B)/ie_kernels_q5.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) $(KERNEL_HDR) | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -DIE_KV_Q4 -DIE_KV_Q5 -I$(B) -S -emit-llvm -o $@.tmp $<
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
 
-$(B)/ie_inkling_kernels.ll: kernels/ie_inkling_kernels.c $(wildcard kernels/ie_inkling_*.inc) core/ie_core.h | $(B)
+$(B)/ie_inkling_kernels.ll: kernels/ie_inkling_kernels.c $(wildcard kernels/ie_inkling_*.inc) $(KERNEL_HDR) | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -I$(B) -S -emit-llvm -o $@.tmp $<
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
 
-$(B)/ie_saluki_kernels.ll: kernels/ie_saluki_kernels.c $(wildcard kernels/*.inc) core/ie_core.h | $(B)
+$(B)/ie_saluki_kernels.ll: kernels/ie_saluki_kernels.c $(wildcard kernels/*.inc) $(KERNEL_HDR) | $(B)
 	$(GPU_CC) -x c -std=c11 --target=amdgcn-amd-amdhsa -mcpu=$(GPU_ARCH) -nogpulib -O3 -I$(B) -S -emit-llvm -o $@.tmp $<
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
 
-$(B)/ie_vision_kernels.ll: kernels/ie_vision_kernels.c $(wildcard kernels/ie_vision_*.inc) core/ie_core.h | $(B)
+$(B)/ie_vision_kernels.ll: kernels/ie_vision_kernels.c $(wildcard kernels/ie_vision_*.inc) $(KERNEL_HDR) | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -I$(B) -S -emit-llvm -o $@.tmp $<
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
@@ -141,27 +142,27 @@ $(B)/ie_mk_gen.h: tools/mk_gen.py kernels/ie_mk.c kernels/ie_kernels.c $(wildcar
 	$(PYTHON) tools/mk_gen.py kernels/ie_mk.c $@ DECODE=$(MK_DECODE) MTP=$(MK_MTP) FLINT=$(MK_FLINT) FLINTL=$(MK_FLINTL) INKLING=$(MK_INKLING) INKLING_VER=$(MK_INKLING_VER)
 # (clang 21 at -O3 writes "amdgpu-waves-per-eu"="8,16": at most 192 VGPRs,
 # so two workgroups per CU; the host checks the count with a launch at load)
-$(B)/ie_mk.ll: kernels/ie_mk.c kernels/ie_kernels.c core/ie_core.h $(B)/ie_mk_gen.h prof/sm_profiler.h | $(B)
+$(B)/ie_mk.ll: kernels/ie_mk.c kernels/ie_kernels.c $(KERNEL_HDR) $(B)/ie_mk_gen.h prof/sm_profiler.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -I$(B) -DMKS_DECODE -S -emit-llvm -o $@.tmp $<
 	sed -E -e '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
-$(B)/ie_mk_mtp.ll: kernels/ie_mk.c kernels/ie_kernels.c core/ie_core.h $(B)/ie_mk_gen.h prof/sm_profiler.h | $(B)
+$(B)/ie_mk_mtp.ll: kernels/ie_mk.c kernels/ie_kernels.c $(KERNEL_HDR) $(B)/ie_mk_gen.h prof/sm_profiler.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -I$(B) -DMKS_MTP -S -emit-llvm -o $@.tmp $<
 	sed -E -e '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
-$(B)/ie_mk_flint.ll: kernels/ie_mk.c kernels/ie_kernels.c core/ie_core.h $(B)/ie_mk_gen.h prof/sm_profiler.h | $(B)
+$(B)/ie_mk_flint.ll: kernels/ie_mk.c kernels/ie_kernels.c $(KERNEL_HDR) $(B)/ie_mk_gen.h prof/sm_profiler.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -I$(B) -DMKS_FLINT -S -emit-llvm -o $@.tmp $<
 	sed -E -e '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
-$(B)/ie_mk_flintl.ll: kernels/ie_mk.c kernels/ie_kernels.c core/ie_core.h $(B)/ie_mk_gen.h prof/sm_profiler.h | $(B)
+$(B)/ie_mk_flintl.ll: kernels/ie_mk.c kernels/ie_kernels.c $(KERNEL_HDR) $(B)/ie_mk_gen.h prof/sm_profiler.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -I$(B) -DMKS_FLINTL -S -emit-llvm -o $@.tmp $<
 	sed -E -e '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
-$(B)/ie_mk_inkling.ll: kernels/ie_mk.c kernels/ie_kernels.c $(wildcard kernels/ie_inkling_*.inc) core/ie_core.h $(B)/ie_mk_gen.h prof/sm_profiler.h | $(B)
+$(B)/ie_mk_inkling.ll: kernels/ie_mk.c kernels/ie_kernels.c $(wildcard kernels/ie_inkling_*.inc) $(KERNEL_HDR) $(B)/ie_mk_gen.h prof/sm_profiler.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -I$(B) -DMKS_INKLING -S -emit-llvm -o $@.tmp $<
 	sed -E -e '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
-$(B)/ie_mk_inkling_ver.ll: kernels/ie_mk.c kernels/ie_kernels.c $(wildcard kernels/ie_inkling_*.inc) core/ie_core.h $(B)/ie_mk_gen.h prof/sm_profiler.h | $(B)
+$(B)/ie_mk_inkling_ver.ll: kernels/ie_mk.c kernels/ie_kernels.c $(wildcard kernels/ie_inkling_*.inc) $(KERNEL_HDR) $(B)/ie_mk_gen.h prof/sm_profiler.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -I$(B) -DMKS_INKLING_VER -S -emit-llvm -o $@.tmp $<
 	sed -E -e '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
@@ -240,7 +241,10 @@ $(B)/wmma_gfx1100.o: tools/wmma_gfx1100_kernel.c kernels/ie_wmma_gfx11.inc | $(B
 $(B)/wmma_gfx1100.hsaco: $(B)/wmma_gfx1100.o
 	$(GPU_LD) -shared -o $@ $<
 
-gfx1100-check-build: $(B)/wmma_gfx1100_check $(B)/wmma_gfx1100.hsaco
+$(B)/kernel_abi_v0.hsaco: tests/kernel_abi_v0.c | $(B)
+	$(GPU_CC) -x c -std=c11 --target=amdgcn-amd-amdhsa -mcpu=gfx1100 -nogpulib -nostdlib -shared -o $@ $<
+
+gfx1100-check-build: $(B)/wmma_gfx1100_check $(B)/wmma_gfx1100.hsaco $(B)/kernel_abi_v0.hsaco
 
 .PHONY: gfx1100-check-build
 

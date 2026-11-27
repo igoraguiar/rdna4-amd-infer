@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.request
 
@@ -34,9 +35,28 @@ def run(args, tag, timeout=120, **env):
     return result.stdout.decode(errors="replace")
 
 
+def check_kernel_abi(model):
+    # Select each fixture the same way a stale Q8 sibling is selected at startup.
+    cases = [(BUILD / "wmma_gfx1100.hsaco", "has no kernel ABI version"),
+             (BUILD / "kernel_abi_v0.hsaco", "has kernel ABI 0, host expects ")]
+    with tempfile.TemporaryDirectory() as tmp:
+        for fixture, diagnostic in cases:
+            module = Path(tmp) / (fixture.stem + ".hsaco")
+            sibling = module.with_name(fixture.stem + "_q8.hsaco")
+            sibling.symlink_to(fixture)
+            result = subprocess.run(
+                [BUILD / "ie-run", model, "--backend", "gpu", "--hsaco", module,
+                 "--tokens", "5", "--n", "1", "--ctx", "64", "--draft", "0"],
+                cwd=ENGINE, env={**ENV, "IE_KV_Q8": "1", "IE_KV_Q4": "0", "IE_KV_Q5": "0"},
+                capture_output=True, text=True, timeout=30)
+            if result.returncode != 1 or f"{sibling} {diagnostic}" not in result.stderr:
+                raise AssertionError(f"expected an ABI error for {sibling}, got {result.returncode}: {result.stderr}")
+
+
 def tiny_checks():
     wmma_checks()
     run(["python3", "tools/make_tiny_gguf.py", BUILD], "fixtures")
+    check_kernel_abi(BUILD / "tiny-qwen2.gguf")
     run(["python3", "tools/make_tiny_qwen35_gguf.py", BUILD / "tiny-qwen35.gguf"], "hybrid-fixture")
     run(["python3", "tools/make_tiny_qwen35_gguf.py", BUILD / "tiny-qwen35-wide.gguf", "--wide"], "wide-fixture")
     results = []
