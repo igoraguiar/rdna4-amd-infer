@@ -8715,6 +8715,44 @@ KERNEL ie_gemv_q5kq8_tr16(const G u32 *qw, const G u16 *qs, const G u8 *xq, G fl
                           const G float *bias, const G float *res, u32 xs, u32 ys, u32 rs) {
   gemv_q5k_tr_run(16u, qw, qs, xq, y, rows, nb, T, bias, res, xs, ys, rs);
 }
+/* One token of a gate + up + SwiGLU + Q8 quantization, each matrix any of MAT_Q8 (2), MAT_Q4K (3), MAT_Q6K (4),
+ * MAT_Q5K (5), MAT_IQ4XS (6), as one launch (src/hip.c swiglu1_fuse; it replaces 2 or 3 launches). Workgroups
+ * 0 .. ffn / 8 - 1 do 8 gate rows each (into y0), the next ffn / 8 the up rows (into y1), with the row functions of the
+ * one-token GEMVs (the same blocks per lane, the same order). The last of the 8 workgroups of a block of 32 ffn
+ * values (cnt[block], device-scope atomic, reset by it) does what ie_swiglu does: silu(g) u into yo, quant_wave into
+ * oq. Bitwise the GEMVs + ie_swiglu. g0, g1: the workgroup index of row 0 of the ffn values in each matrix (the up rows
+ * of a concatenated [gate | up] start at ffn / 8). ffn % 32 == 0; the host launches exactly ffn / 4 workgroups. */
+static inline __attribute__((always_inline)) void sw1_rows(u32 kind, u32 g, const G u32 *qw, const G u16 *qs,
+                                                           const G u8 *xq, G float *y, u32 rows, u32 nb) {
+  const G float *nul = 0;
+  if (kind == 5u) gemv_q5kq8_rows(g, qw, qs, xq, y, rows, nb, nul, nul);
+  else if (kind == 6u) gemv_iq4xsq8_rows(g, qw, qs, xq, y, rows, nb, nul, nul);
+  else if (kind == 3u) gemv_q4kq8_rows(g, qw, qs, xq, y, rows, nb, nul, nul);
+  else if (kind == 4u) gemv_q6kq8_rows(g, qw, qs, xq, y, rows, nb, nul, nul);
+  else gemv_q8q8_rows(g, qw, (const G f16 *)qs, xq, y, rows, nb, nul, nul);
+}
+static LDS u32 sw1_last;
+KERNEL ie_gemv_swiglu1(u32 k0, const G u32 *qw0, const G u16 *qs0, u32 rows0, u32 g0, u32 k1, const G u32 *qw1,
+                       const G u16 *qs1, u32 rows1, u32 g1, const G u8 *xq, G float *y0, G float *y1, G float *yo,
+                       G u8 *oq, u32 ffn, u32 nb, G u32 *cnt) {
+  const u32 wg = wgid(), half = ffn >> 3, up = wg >= half, gi = up ? wg - half : wg;
+  if (up) sw1_rows(k1, g1 + gi, qw1, qs1, xq, y1, rows1, nb);
+  else sw1_rows(k0, g0 + gi, qw0, qs0, xq, y0, rows0, nb);
+  const u32 blk = gi >> 2;
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+  barrier();
+  if (tid() == 0u) sw1_last = __scoped_atomic_fetch_add(cnt + blk, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) == 7u;
+  barrier();
+  if (!sw1_last) return;
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+  if ((tid() >> 5) != 0u) return;
+  const u32 r = 32u * blk + lane();
+  const float g = y0[8u * g0 + r], u = y1[8u * g1 + r];
+  const float v = g / (1.0f + __builtin_expf(-g)) * u;
+  if (yo) yo[r] = v;
+  if (oq) quant_wave(v, blk, oq, ffn >> 5);
+  if (lane() == 0u) cnt[blk] = 0u;
+}
 #include "ie_raw_swiglu.inc"
 #endif /* !IE_MEGA */
 
