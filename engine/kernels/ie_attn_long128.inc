@@ -21,7 +21,13 @@ static LDS u32 al128_last[16];
 #if defined(IE_KV_Q8)
 #define AL128_REC 136ul
 #elif defined(IE_KV_QUANT)
-#define AL128_REC 80ul
+#define AL128_REC ((unsigned long)KVR(128u)) /* 4 bit: 80; Q5: 96 (the fifth-bit words at KVQ_HBO(128) = 80) */
+#endif
+#ifdef IE_KV_Q5
+/* the fifth bits of this lane's 8 values at the columns 16 w + 8 hl .. (block w / 2, from bit 16 (w & 1) + 8 hl on) */
+#define AL128_V5(rec) (*(const G u32 *)((rec) + KVQ_HBO(128ul) + 4ul * (w >> 1)) >> (16u * (w & 1u) + 8u * hl))
+#else
+#define AL128_V5(rec) 0u
 #endif
 
 /* One wave sums n partials at ph (AL_PSZ floats apart): M2 = max M_t, w_t = exp(M_t - M2), L2 = sum l_t w_t, and lane l
@@ -95,13 +101,15 @@ static inline void al128_final(f32x4 a0, float L2, G float *ox, G u8 *oqx, const
 #else
 #define AL128_VDECL                                                                                     \
   u32 vr[8];                                                                                            \
-  u32 vdm[8];
+  u32 vdm[8];                                                                                           \
+  u32 vhb[8]; /* Q5: the fifth bits (0 in the 4-bit build) */
 #define AL128_VLOAD                                                                                     \
   _Pragma("unroll") for (u32 kt = 0; kt < 8u; kt++) if (c0 + 16u * kt < kend) {                         \
     const unsigned long row = c0 + 16u * kt + rl < kend ? c0 + 16u * kt + rl : kend - 1u;               \
     const G u8 *rec = (const G u8 *)vc + (row * n_kv + kh) * AL128_REC;                                 \
     vr[kt] = *(const G u32 *)(rec + 8ul * w + 4ul * hl);                                                \
     vdm[kt] = *(const G u32 *)(rec + 64ul + 4ul * (w >> 1));                                            \
+    vhb[kt] = AL128_V5(rec);                                                                            \
   }
 #endif
 
@@ -134,10 +142,15 @@ static inline v8f al128_kdot(const G kvt *kc, unsigned long row, u32 n_kv, u32 k
 #else
     const u32 kw = ((const G u32 *)(rec + 32ul * hl))[ks];
     const u32 dm = ((const G u32 *)(rec + 64ul + 8ul * hl))[ks >> 2];
+#ifdef IE_KV_Q5
+    const u32 kh5 = ((const G u32 *)(rec + KVQ_HBO(128ul) + 8ul * hl))[ks >> 2] >> (8u * (ks & 3u));
+#else
+    const u32 kh5 = 0u;
+#endif
     const float kd = al_lo(dm), km = al_hi(dm);
 #pragma unroll
     for (u32 e = 0; e < 8u; e++) {
-      const float x = __builtin_fmaf((float)((kw >> (4u * e)) & 15u), kd, km);
+      const float x = __builtin_fmaf((float)(((kw >> (4u * e)) & 15u) | KVQ_HB(kh5, e)), kd, km);
       kh8[e] = (f16)x;
       kl8[e] = (f16)(x - (float)kh8[e]);
     }
@@ -163,10 +176,11 @@ static inline void al128_vrow(const G kvt *vc, unsigned long row, u32 n_kv, u32 
 #else
   const G u8 *rec = (const G u8 *)vc + (row * n_kv + kh) * AL128_REC;
   const u32 v = *(const G u32 *)(rec + 8ul * w + 4ul * hl), dm = *(const G u32 *)(rec + 64ul + 4ul * (w >> 1));
+  const u32 vh5 = AL128_V5(rec);
   const float vd = al_lo(dm), vm = al_hi(dm);
 #pragma unroll
   for (u32 e = 0; e < 8u; e++) {
-    const float x = __builtin_fmaf((float)((v >> (4u * e)) & 15u), vd, vm);
+    const float x = __builtin_fmaf((float)(((v >> (4u * e)) & 15u) | KVQ_HB(vh5, e)), vd, vm);
     (*vh)[e] = (f16)x;
     (*vl)[e] = (f16)(x - (float)(*vh)[e]);
   }
@@ -196,6 +210,7 @@ static inline __attribute__((always_inline)) void al128_body(const G float *q, c
 #else
   u32x4 kq[2]; /* the nibbles of the dims 64 hl .. 64 hl + 63 (one u32x4 per block of 32), and the (d, m) pairs */
   u32 kdm[2];
+  u32 khb[2] = {0u, 0u}; /* Q5: the fifth bits of the 2 blocks (0 in the 4-bit build) */
 #endif
   if (kon) {
     const unsigned long row = kb + rl < kend ? kb + rl : kend - 1u;
@@ -215,6 +230,10 @@ static inline __attribute__((always_inline)) void al128_body(const G float *q, c
     for (u32 i = 0; i < 2u; i++) kq[i] = ((const G u32x4 *)(rec + 32ul * hl))[i];
 #pragma unroll
     for (u32 i = 0; i < 2u; i++) kdm[i] = ((const G u32 *)(rec + 64ul + 8ul * hl))[i];
+#ifdef IE_KV_Q5
+#pragma unroll
+    for (u32 i = 0; i < 2u; i++) khb[i] = ((const G u32 *)(rec + KVQ_HBO(128ul) + 8ul * hl))[i];
+#endif
 #endif
   }
   AL128_VDECL
@@ -269,11 +288,11 @@ static inline __attribute__((always_inline)) void al128_body(const G float *q, c
       al_deq8(kq[ks >> 1][2u * (ks & 1u)], kq[ks >> 1][2u * (ks & 1u) + 1u], ksc[ks >> 2], &kh8, &kl8);
 #else
       {
-        const u32 kw = kq[ks >> 2][ks & 3u];
+        const u32 kw = kq[ks >> 2][ks & 3u], kh5 = khb[ks >> 2] >> (8u * (ks & 3u));
         const float kd = al_lo(kdm[ks >> 2]), km = al_hi(kdm[ks >> 2]);
 #pragma unroll
         for (u32 e = 0; e < 8u; e++) {
-          const float x = __builtin_fmaf((float)((kw >> (4u * e)) & 15u), kd, km);
+          const float x = __builtin_fmaf((float)(((kw >> (4u * e)) & 15u) | KVQ_HB(kh5, e)), kd, km);
           kh8[e] = (f16)x;
           kl8[e] = (f16)(x - (float)kh8[e]);
         }
@@ -378,7 +397,7 @@ static inline __attribute__((always_inline)) void al128_body(const G float *q, c
           const float vd = al_lo(vdm[kt]), vm = al_hi(vdm[kt]);
 #pragma unroll
           for (u32 e = 0; e < 8u; e++) {
-            const float x = __builtin_fmaf((float)((vr[kt] >> (4u * e)) & 15u), vd, vm);
+            const float x = __builtin_fmaf((float)(((vr[kt] >> (4u * e)) & 15u) | KVQ_HB(vhb[kt], e)), vd, vm);
             vh[e] = (f16)x;
             vl[e] = (f16)(x - (float)vh[e]);
           }

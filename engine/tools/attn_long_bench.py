@@ -194,27 +194,32 @@ def quant_q8(x):
     return rec, deq
 
 
-def quant_q4(x):
+def quant_q4(x, q5=False):
     """x: [n, hd] float32 -> records [n, hd/2 + hd/8] uint8 (value i in byte i/2, even i low nibble; then per block of 32
-    an fp16 d and an fp16 m), dequantized float32 = fmaf(q, d, m)."""
+    an fp16 d and an fp16 m), dequantized float32 = fmaf(q, d, m). q5 (Q5_1, IE_KV_Q5): q = 0 .. 31, the nibbles hold
+    q & 15, and hd/32 u32 words follow (bit j of word b: bit 4 of value 32 b + j), records of hd/2 + hd/4 bytes."""
+    qmax = 31 if q5 else 15
     n, hd = x.shape
     xb = x.reshape(n, hd // 32, 32)
     mx = xb.max(axis=2)
     mn = xb.min(axis=2)
-    dh = ((mx - mn) / np.float32(15.0)).astype(np.float16)
+    dh = ((mx - mn) / np.float32(qmax)).astype(np.float16)
     mh = mn.astype(np.float16)
     d = dh.astype(np.float32)
     m = mh.astype(np.float32)
     d_safe = np.where(d == 0, 1.0, d)
-    qi = np.clip(np.rint((xb - m[:, :, None]) / d_safe[:, :, None]), 0, 15)
+    qi = np.clip(np.rint((xb - m[:, :, None]) / d_safe[:, :, None]), 0, qmax)
     qi = np.where(d[:, :, None] == 0, 0, qi).astype(np.uint8)
     q = qi.reshape(n, hd)
-    rec = np.empty((n, hd // 2 + hd // 8), dtype=np.uint8)
-    rec[:, : hd // 2] = q[:, 0::2] | (q[:, 1::2] << 4)
+    rec = np.empty((n, hd // 2 + hd // 8 + (hd // 8 if q5 else 0)), dtype=np.uint8)
+    rec[:, : hd // 2] = (q[:, 0::2] & 15) | ((q[:, 1::2] & 15) << 4)
     dm = np.empty((n, hd // 32, 2), dtype=np.float16)
     dm[:, :, 0] = dh
     dm[:, :, 1] = mh
-    rec[:, hd // 2 :] = dm.view(np.uint8).reshape(n, hd // 8)
+    rec[:, hd // 2 : hd // 2 + hd // 8] = dm.view(np.uint8).reshape(n, hd // 8)
+    if q5:
+        hb = ((qi.astype(np.uint32) >> 4) & 1) << np.arange(32, dtype=np.uint32)  # [n, hd/32, 32]
+        rec[:, hd // 2 + hd // 8 :] = hb.sum(axis=2, dtype=np.uint32).astype("<u4").view(np.uint8).reshape(n, hd // 8)
     deq = (qi.astype(np.float32) * d[:, :, None] + m[:, :, None]).reshape(n, hd)  # exact product, one rounding: fmaf
     return rec, deq
 
@@ -232,8 +237,8 @@ def make_kv(rng, nrows, n_kv, hd, q8, dist):
             x[:, :4] *= 8.0
         if not out:
             x *= KSCALE
-        if q8 == "q4":
-            rec, deq = quant_q4(x)
+        if q8 in ("q4", "q5"):
+            rec, deq = quant_q4(x, q8 == "q5")
             out.append((rec, deq.astype(np.float64).reshape(nrows, n_kv, hd)))
         elif q8:
             rec, deq = quant_q8(x)
@@ -272,6 +277,7 @@ def main():
     ap.add_argument("--hsaco", default=os.path.join(HERE, "..", "build", "ie_kernels.hsaco"))
     ap.add_argument("--q8", action="store_true")
     ap.add_argument("--q4", action="store_true", help="the 4-bit KV cache (build/ie_kernels_q4.hsaco)")
+    ap.add_argument("--q5", action="store_true", help="the Q5_1 KV cache (build/ie_kernels_q5.hsaco)")
     ap.add_argument("--vmm", action="store_true", help="K and V in virtual memory mapped in 8 MiB chunks (as the engine's growing KV cache)")
     ap.add_argument("--pos", default="3000", help="comma list of positions")
     ap.add_argument("--T", default="1", help="comma list of chunk sizes")
@@ -335,7 +341,9 @@ def run_case(a, mod, pos, T):
     kernels = a.kernels.split(",")
     if a.q4:
         a.q8 = "q4"
-    krow = (hd // 2 + hd // 8) if a.q4 else (hd + hd // 16) if a.q8 else hd * 2  # bytes of a (position, head) record
+    if a.q5:
+        a.q8 = "q5"
+    krow = (hd // 2 + hd // 4) if a.q5 else (hd // 2 + hd // 8) if a.q4 else (hd + hd // 16) if a.q8 else hd * 2  # bytes of a (position, head) record
     kvbytes = lambda rows: rows * n_kv * krow
     # ---- one layer of KV for the checks
     (Kd, Kf), (Vd, Vf) = make_kv(rng, kend, n_kv, hd, a.q8, a.dist)
@@ -442,7 +450,7 @@ def run_case(a, mod, pos, T):
         return ob[name].get(np.float32, T * ost // 4).reshape(T, ost // 4)[:, : n_head * hd].reshape(T, n_head, hd)
 
     if a.check:
-        print("check: pos %d T %d (keys %d), %s KV, dist %s, gate %d, oq %d" % (pos, T, kend, "q4" if a.q4 else "q8" if a.q8 else "f16", a.dist,
+        print("check: pos %d T %d (keys %d), %s KV, dist %s, gate %d, oq %d" % (pos, T, kend, a.q8 if a.q8 in ("q4", "q5") else "q8" if a.q8 else "f16", a.dist,
                                                                                 a.gate, a.oq))
         cnt.zero()
         ref = reference(q, Kf, Vf, pos, T, n_head, n_kv, hd, gate_ref, gstride)
@@ -521,7 +529,7 @@ def run_case(a, mod, pos, T):
         for b in vcs[1:]:
             b.put(Vd)
         print("time: pos %d T %d (keys %d), %s KV, %d layers cycled, KV %.1f MB per layer" % (
-            pos, T, kend, "q4" if a.q4 else "q8" if a.q8 else "f16", layers, bytes_kv / 1e6))
+            pos, T, kend, a.q8 if a.q8 in ("q4", "q5") else "q8" if a.q8 else "f16", layers, bytes_kv / 1e6))
         stream = C.c_void_p()
         ck(H.hipStreamCreate(C.byref(stream)), "hipStreamCreate")
         e0, e1 = C.c_void_p(), C.c_void_p()

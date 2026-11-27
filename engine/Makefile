@@ -23,7 +23,7 @@ SRC = $(ENGINE_SRC) src/main.c
 HDR = src/common.h src/gguf.h src/model.h src/backend.h src/gen.h src/q3k.h core/ie_core.h core/ie_ext.h src/iq3s_grid.h $(B)/ie_mk_gen.h prof/sm_profiler.h
 CFLAGS += -I$(B)
 
-all: $(B)/ie-run $(B)/ie-serve $(B)/smp_demo $(B)/smp_demo.hsaco $(B)/ie_kernels.hsaco $(B)/ie_kernels_q8.hsaco $(B)/ie_kernels_q4.hsaco $(B)/ie_inkling_kernels.hsaco $(B)/ie_saluki_kernels.hsaco $(B)/ie_vision_kernels.hsaco $(B)/ie_mk.hsaco $(B)/ie_mk_mtp.hsaco $(B)/ie_mk_flint.hsaco $(B)/ie_mk_flintl.hsaco $(B)/ie_mk_inkling.hsaco $(B)/ie_mk_inkling_ver.hsaco
+all: $(B)/ie-run $(B)/ie-serve $(B)/smp_demo $(B)/smp_demo.hsaco $(B)/ie_kernels.hsaco $(B)/ie_kernels_q8.hsaco $(B)/ie_kernels_q4.hsaco $(B)/ie_kernels_q5.hsaco $(B)/ie_inkling_kernels.hsaco $(B)/ie_saluki_kernels.hsaco $(B)/ie_vision_kernels.hsaco $(B)/ie_mk.hsaco $(B)/ie_mk_mtp.hsaco $(B)/ie_mk_flint.hsaco $(B)/ie_mk_flintl.hsaco $(B)/ie_mk_inkling.hsaco $(B)/ie_mk_inkling_ver.hsaco
 
 $(B):
 	mkdir -p $(B)
@@ -95,6 +95,12 @@ $(B)/ie_kernels_q4.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) core/ie_co
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
 
+# Q5_1 KV cache: the 4-bit build plus the fifth bits (IE_KV_Q5=1 picks it)
+$(B)/ie_kernels_q5.ll: kernels/ie_kernels.c $(wildcard kernels/*.inc) core/ie_core.h | $(B)
+	$(GPU_CC) $(GPU_CFLAGS) -DIE_KV_Q4 -DIE_KV_Q5 -I$(B) -S -emit-llvm -o $@.tmp $<
+	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
+	rm -f $@.tmp
+
 $(B)/ie_inkling_kernels.ll: kernels/ie_inkling_kernels.c $(wildcard kernels/ie_inkling_*.inc) core/ie_core.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -I$(B) -S -emit-llvm -o $@.tmp $<
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
@@ -110,10 +116,10 @@ $(B)/ie_vision_kernels.ll: kernels/ie_vision_kernels.c $(wildcard kernels/ie_vis
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
 
-$(B)/ie_kernels_q8.o $(B)/ie_kernels_q4.o $(B)/ie_inkling_kernels.o $(B)/ie_saluki_kernels.o $(B)/ie_vision_kernels.o: $(B)/%.o: $(B)/%.ll
+$(B)/ie_kernels_q8.o $(B)/ie_kernels_q4.o $(B)/ie_kernels_q5.o $(B)/ie_inkling_kernels.o $(B)/ie_saluki_kernels.o $(B)/ie_vision_kernels.o: $(B)/%.o: $(B)/%.ll
 	$(GPU_CC) -nogpulib --target=amdgcn-amd-amdhsa -mcpu=$(GPU_ARCH) -O3 -c -o $@ $<
 
-$(B)/ie_kernels_q8.hsaco $(B)/ie_kernels_q4.hsaco $(B)/ie_inkling_kernels.hsaco $(B)/ie_saluki_kernels.hsaco $(B)/ie_vision_kernels.hsaco: $(B)/%.hsaco: $(B)/%.o
+$(B)/ie_kernels_q8.hsaco $(B)/ie_kernels_q4.hsaco $(B)/ie_kernels_q5.hsaco $(B)/ie_inkling_kernels.hsaco $(B)/ie_saluki_kernels.hsaco $(B)/ie_vision_kernels.hsaco: $(B)/%.hsaco: $(B)/%.o
 	$(GPU_LD) -shared -o $@ $<
 
 # The megakernel (kernels/ie_mk.c, IE_MK=1): the kernels of a run as
@@ -249,7 +255,10 @@ gfx1100-q8: gfx1100
 gfx1100-q4: gfx1100
 	$(MAKE) B=build-gfx1100 GPU_ARCH=gfx1100 GPU_CC=$(ROCM_PATH)/bin/amdclang GPU_LD=$(ROCM_PATH)/lib/llvm/bin/ld.lld build-gfx1100/ie_kernels_q4.hsaco
 
-.PHONY: gfx1100 gfx1100-q8 gfx1100-q4
+gfx1100-q5: gfx1100
+	$(MAKE) B=build-gfx1100 GPU_ARCH=gfx1100 GPU_CC=$(ROCM_PATH)/bin/amdclang GPU_LD=$(ROCM_PATH)/lib/llvm/bin/ld.lld build-gfx1100/ie_kernels_q5.hsaco
+
+.PHONY: gfx1100 gfx1100-q8 gfx1100-q4 gfx1100-q5
 
 gfx1100-check: gfx1100
 	$(MAKE) B=build-gfx1100 GPU_ARCH=gfx1100 GPU_CC=$(ROCM_PATH)/bin/amdclang GPU_LD=$(ROCM_PATH)/lib/llvm/bin/ld.lld build-gfx1100/ie_kernels_f32.hsaco gfx1100-check-build

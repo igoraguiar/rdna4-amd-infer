@@ -2639,6 +2639,7 @@ void graph_cap_exp_gu(graph *g, const model *m) {
   /* (2) Cap k_conv/k_clip/v_conv/v_norm to 16 rows when fused KV pipeline (bit 25 R2 or bit 75 R8) handles T >= 17. */
   const int kv_q_env = (getenv("IE_KV_Q8") && getenv("IE_KV_Q8")[0] != '0') ||
                        (getenv("IE_KV_Q4") && getenv("IE_KV_Q4")[0] != '0') ||
+                       (getenv("IE_KV_Q5") && getenv("IE_KV_Q5")[0] != '0') ||
                        (getenv("IE_MEGAKERNEL") && getenv("IE_MEGAKERNEL")[0] != '0');
   const char *gkve = getenv("IE_INK_GLOB_KV");
   const int glob_kv_on = gkve && *gkve && strcmp(gkve, "f16") != 0 && strcmp(gkve, "0") != 0;

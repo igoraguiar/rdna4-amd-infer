@@ -105,6 +105,9 @@ typedef _Float16 kv4 __attribute__((ext_vector_type(4)));
 #if defined(IE_KV_Q8) && defined(IE_KV_Q4)
 #error "IE_KV_Q8 and IE_KV_Q4"
 #endif
+#if defined(IE_KV_Q5) && !defined(IE_KV_Q4)
+#error "IE_KV_Q5 is built with IE_KV_Q4 (the 4-bit record plus a word of fifth bits per block)"
+#endif
 #if defined(IE_KV_Q8) || defined(IE_KV_Q4)
 #define IE_KV_QUANT 1 /* the cache is quantized: the records of KVROWP */
 #endif
@@ -113,21 +116,46 @@ typedef _Float16 kv4 __attribute__((ext_vector_type(4)));
  * fp16 (d, m), one pair per block of 32 values along the head dimension: value = fmaf(q, d, m) with q = 0 .. 15,
  * m = the block's minimum rounded to fp16, d = (max - min) / 15 rounded to fp16, q = round((x - m) / d) limited to
  * 0 .. 15. The value is exact in f32, so every attention kernel reads the same numbers. A record is hd * 5 / 8 bytes
- * (160 for hd = 256: 16-byte aligned). The same macros as for q8_0. */
+ * (160 for hd = 256: 16-byte aligned). The same macros as for q8_0.
+ * The Q5_1 KV cache (-DIE_KV_Q4 -DIE_KV_Q5, build/ie_kernels_q5.hsaco; the host picks it with IE_KV_Q5=1): llama.cpp's
+ * q5_1 numbers in our own layout. The 4-bit record and then hd / 32 u32 words of fifth bits (bit j of word b: bit 4 of
+ * the value 32 b + j), q = 0 .. 31, d = (max - min) / 31: a record is hd * 3 / 4 bytes (192 for hd = 256, 96 for 128).
+ * Every 4-bit path reads the same nibbles and (d, m) at the same offsets and ORs in KVQ_HB(word, bit) (0 in the 4-bit
+ * build), so the Q5 build is the 4-bit build (IE_KV_Q4 stays defined, the host sees both markers) plus the fifth bits. */
 #ifdef IE_KV_Q4
+#ifdef IE_KV_Q5
+#define KVQ_MAX 31                              /* the largest q */
+#define KVR(hd) ((hd) / 2 + (hd) / 8 + (hd) / 8) /* bytes of a record */
+#define KVQ_HBO(hd) ((hd) / 2 + (hd) / 8)       /* the byte offset of the fifth-bit words in a record */
+#define KVQ_HB(h, b) ((((h) >> (b)) & 1u) << 4) /* bit b of the word h as bit 4 of q */
+#else
+#define KVQ_MAX 15
 #define KVR(hd) ((hd) / 2 + (hd) / 8) /* bytes of a record */
+#define KVQ_HB(h, b) ((void)(h), 0u)
+#endif
 typedef const G u8 *kvrow_t;
 #define KVROWP(c, p, kh) ((void)kvd, ((const G u8 *)(c)) + ((unsigned long)(p) * n_kv + (kh)) * KVR(hd))
+static inline u32 kvq_hbw(kvrow_t r, u32 hd, u32 blk) { /* the fifth bits of block blk (Q5; 0 in the 4-bit build) */
+#ifdef IE_KV_Q5
+  return ((const G u32 *)(r + KVQ_HBO(hd)))[blk];
+#else
+  (void)r, (void)hd, (void)blk;
+  return 0u;
+#endif
+}
 static inline float kvq_1(kvrow_t r, u32 hd, u32 i) {
   const G f16 *dm = (const G f16 *)(r + hd / 2) + 2u * (i >> 5);
-  return __builtin_fmaf((float)(((u32)r[i >> 1] >> (4u * (i & 1u))) & 15u), (float)dm[0], (float)dm[1]);
+  const u32 q = (((u32)r[i >> 1] >> (4u * (i & 1u))) & 15u) | KVQ_HB(kvq_hbw(r, hd, i >> 5), i & 31u);
+  return __builtin_fmaf((float)q, (float)dm[0], (float)dm[1]);
 }
 static inline f32x4 kvq_4(kvrow_t r, u32 hd, u32 e4) {
-  const u32 w = ((const G unsigned short *)r)[e4];
+  const u32 w = ((const G unsigned short *)r)[e4], h = kvq_hbw(r, hd, e4 >> 3) >> (4u * (e4 & 7u));
   const G f16 *dm = (const G f16 *)(r + hd / 2) + 2u * (e4 >> 3);
   const float d = (float)dm[0], m = (float)dm[1];
-  return (f32x4){__builtin_fmaf((float)(w & 15u), d, m), __builtin_fmaf((float)((w >> 4) & 15u), d, m),
-                 __builtin_fmaf((float)((w >> 8) & 15u), d, m), __builtin_fmaf((float)(w >> 12), d, m)};
+  return (f32x4){__builtin_fmaf((float)((w & 15u) | KVQ_HB(h, 0u)), d, m),
+                 __builtin_fmaf((float)(((w >> 4) & 15u) | KVQ_HB(h, 1u)), d, m),
+                 __builtin_fmaf((float)(((w >> 8) & 15u) | KVQ_HB(h, 2u)), d, m),
+                 __builtin_fmaf((float)((w >> 12) | KVQ_HB(h, 3u)), d, m)};
 }
 #define KVAT(r, i) kvq_1(r, hd, i)
 #define KVLD4(c, p, kh, e4) kvq_4(KVROWP(c, p, kh), hd, e4)
@@ -346,12 +374,16 @@ static inline float kvq_wmax(float v) { /* the maximum of a wave (any sign), in 
 }
 static inline void kvq_store(float v, G u8 *rec, u32 hd, u32 i) {
   const float mx = kvq_wmax(v), mn = -kvq_wmax(-v);
-  const f16 dh = (f16)((mx - mn) / 15.0f), mh = (f16)mn;
+  const f16 dh = (f16)((mx - mn) / (float)KVQ_MAX), mh = (f16)mn;
   const float d = (float)dh, m = (float)mh;
   int qi = d != 0.0f ? (int)__builtin_roundf((v - m) / d) : 0;
-  qi = qi > 15 ? 15 : qi < 0 ? 0 : qi;
+  qi = qi > KVQ_MAX ? KVQ_MAX : qi < 0 ? 0 : qi;
   const int qn = (int)shfl_xor_f((float)qi, 1u); /* the value of the next lane (an even lane writes the byte) */
-  if (i < hd && (lane() & 1u) == 0u) rec[i >> 1] = (u8)(qi | (qn << 4));
+  if (i < hd && (lane() & 1u) == 0u) rec[i >> 1] = (u8)((qi & 15) | ((qn & 15) << 4));
+#ifdef IE_KV_Q5
+  const u32 hb = __builtin_amdgcn_ballot_w32((qi & 16) != 0); /* bit j: bit 4 of lane j's q (lane j holds 32 b + j) */
+  if (lane() == 0u && i < hd) ((G u32 *)(rec + KVQ_HBO(hd)))[i >> 5] = hb;
+#endif
   if (lane() == 0u && i < hd) {
     ((G f16 *)(rec + hd / 2))[2u * (i >> 5)] = dh;
     ((G f16 *)(rec + hd / 2))[2u * (i >> 5) + 1u] = mh;
@@ -3441,7 +3473,10 @@ KERNEL ie_kv_f16(void) {} /* marker: the KV cache is fp16 */
 KERNEL ie_kv_q8(void) {} /* marker: the KV cache is q8_0 (see KVROWP) */
 #endif
 #ifdef IE_KV_Q4
-KERNEL ie_kv_q4(void) {} /* marker: the KV cache is 4 bit (see KVROWP) */
+KERNEL ie_kv_q4(void) {} /* marker: the KV cache is 4 bit (see KVROWP); also in the Q5 build, with ie_kv_q5 */
+#endif
+#ifdef IE_KV_Q5
+KERNEL ie_kv_q5(void) {} /* marker: the KV cache is Q5_1 (the 4-bit record plus the fifth bits, see KVROWP) */
 #endif
 
 /* One decode token. One workgroup per query head h (GQA: KV head h / grp).
@@ -4101,6 +4136,20 @@ static inline void al_deq8(u32 w0, u32 w1, f16 s, h8 *hi, h8 *lo) {
   *lo = (h8){l0[0], l0[1], l1[0], l1[1], l2[0], l2[1], l3[0], l3[1]};
 }
 #endif
+/* AL_VZQ (gfx1100, quantized KV; default 1): AL_VZ (below) for the quantized caches. The tile with masked keys is
+ * computed once per token of the workgroup with that token's masked V rows 0: for 4 bit / Q5_1 the dequantized hi and
+ * lo planes; for q8_0 the int8 values and the block scale (the q8 P V scales by the wave maximum of the tile's scales,
+ * which also differed between a chunk and a lone token). Without it a token of an MTP verify chunk differs from the
+ * same token alone (tools/attn_long_bench.py --check: ~1e-9 .. 7e-9) and --draft 5 gave 5 of 12 (4 bit), 4 of 12
+ * (Q5_1) and 6 of 12 (q8_0) greedy answers byte-identical to --draft 0 (2026-11-27). */
+#if defined(__gfx1100__) && defined(IE_KV_QUANT) && !defined(IE_MEGA)
+#ifndef AL_VZQ
+#define AL_VZQ 1
+#endif
+#else
+#undef AL_VZQ
+#define AL_VZQ 0
+#endif
 #include "ie_attn_long_q8.inc"
 #if !defined(IE_KV_QUANT)
 #define AL_VDECL h8 vr[8][2];
@@ -4123,16 +4172,28 @@ static inline void al_deq8(u32 w0, u32 w1, f16 s, h8 *hi, h8 *lo) {
     vsc[kt] = ((const G f16 *)(rec + 256))[w];                                                          \
   }
 #else
-/* 4 bit: the 16 values (8 bytes) of columns 32 w + 16 hl .. of key row rl, and the (d, m) pair of the block w */
+/* 4 bit: the 16 values (8 bytes) of columns 32 w + 16 hl .. of key row rl, and the (d, m) pair of the block w; Q5:
+ * also their 16 fifth bits (the word of block w from bit 16 hl on) */
+#ifdef IE_KV_Q5
+#define AL_V5DECL u32 vhb[8];
+#define AL_V5LOAD(kt, rec) vhb[kt] = *(const G u32 *)((rec) + KVQ_HBO(256ul) + 4ul * w) >> (16u * hl);
+#define AL_V5(kt) vhb[kt]
+#else
+#define AL_V5DECL
+#define AL_V5LOAD(kt, rec)
+#define AL_V5(kt) 0u
+#endif
 #define AL_VDECL                                                                                        \
   u32x2 vr[8];                                                                                          \
-  u32 vdm[8];
+  u32 vdm[8];                                                                                           \
+  AL_V5DECL
 #define AL_VLOAD                                                                                        \
   _Pragma("unroll") for (u32 kt = 0; kt < 8u; kt++) if (c0 + 16u * kt < kend && !(AL_DBG & 2)) {          \
     const unsigned long row = c0 + 16u * kt + rl < kend ? c0 + 16u * kt + rl : kend - 1u;               \
-    const G u8 *rec = (const G u8 *)vc + (row * n_kv + kh) * 160ul;                                     \
+    const G u8 *rec = (const G u8 *)vc + (row * n_kv + kh) * (unsigned long)KVR(256u);                  \
     vr[kt] = *(const G u32x2 *)(rec + 16ul * w + 8ul * hl);                                              \
     vdm[kt] = *(const G u32 *)(rec + 128ul + 4ul * w);                                                   \
+    AL_V5LOAD(kt, rec)                                                                                  \
   }
 #endif
 /* early: load the V slice before the scores (more registers, but the V loads overlap the K loads and the scores:
@@ -4230,6 +4291,12 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
 #else
   u32x4 kq[4]; /* the nibbles of the dims 128 hl .. 128 hl + 127 of the key (one u32x4 per block of 32), and the (d, m) pairs */
   u32 kdm[4];
+#ifdef IE_KV_Q5
+  u32 khb[4]; /* Q5: the fifth bits of the 4 blocks */
+#define AL_KHB(i) khb[i]
+#else
+#define AL_KHB(i) 0u
+#endif
 #endif
   if (kon) {
     const unsigned long row = kb + rl < kend ? kb + rl : kend - 1u;
@@ -4240,11 +4307,15 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
 #elif defined(IE_KV_Q8)
     al_q8_kload(kc, row, n_kv, kh, hl, kq, &ksc4);
 #else
-    const G u8 *rec = (const G u8 *)kc + (row * n_kv + kh) * 160ul;
+    const G u8 *rec = (const G u8 *)kc + (row * n_kv + kh) * (unsigned long)KVR(256u);
 #pragma unroll
     for (u32 i = 0; i < 4u; i++) kq[i] = ((const G u32x4 *)(rec + 64ul * hl))[i];
 #pragma unroll
     for (u32 i = 0; i < 4u; i++) kdm[i] = ((const G u32 *)(rec + 128ul + 16ul * hl))[i];
+#ifdef IE_KV_Q5
+#pragma unroll
+    for (u32 i = 0; i < 4u; i++) khb[i] = ((const G u32 *)(rec + KVQ_HBO(256ul) + 16ul * hl))[i];
+#endif
 #endif
   }
   AL_VDECL
@@ -4338,10 +4409,11 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
       h8 kh8, kl8; /* dequantized (exact in f32) and split into fp16 hi + lo */
       {
         const u32 kw = kq[ks >> 2][ks & 3u]; /* the 8 nibbles of the dims 8 ks .. 8 ks + 7 */
+        const u32 kh5 = AL_KHB(ks >> 2) >> (8u * (ks & 3u)); /* Q5: their fifth bits */
         const float kd = al_lo(kdm[ks >> 2]), km = al_hi(kdm[ks >> 2]);
 #pragma unroll
         for (u32 e = 0; e < 8u; e++) {
-          const float x = __builtin_fmaf((float)((kw >> (4u * e)) & 15u), kd, km);
+          const float x = __builtin_fmaf((float)(((kw >> (4u * e)) & 15u) | KVQ_HB(kh5, e)), kd, km);
           kh8[e] = (f16)x;
           kl8[e] = (f16)(x - (float)kh8[e]);
         }
@@ -4497,14 +4569,52 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
         al_q8_pv_tile(vc, vr[kt], vsc[kt], pp, sc, tr, pos, c0, kt, kend, pg, grp, T, n_kv, kh, w, hl, rl, acc);
         continue;
 #else
-        LDSP f16 *scl = sc + 32u * AL_SS;
-        const float vd = al_lo(vdm[kt]), vm = al_hi(vdm[kt]);
+        /* 4 bit / Q5_1: V dequantized (exact in f32) as an fp16 hi and lo plane; per accumulator the WMMAs P hi V hi,
+         * P lo V hi, P hi V lo. A tile with masked keys (AL_VZQ) is computed once per token of the workgroup with that
+         * token's masked V rows 0, and each pair keeps its own token's result (as AL_VZ for fp16). */
+        {
+          LDSP f16 *scl = sc + 32u * AL_SS;
+          const float vd = al_lo(vdm[kt]), vm = al_hi(vdm[kt]);
+          f16 vh[16], vl[16];
 #pragma unroll
-        for (u32 e = 0; e < 16u; e++) {
-          const float x = __builtin_fmaf((float)((vr[kt][e >> 3] >> (4u * (e & 7u))) & 15u), vd, vm);
-          const f16 hv = (f16)x;
-          sc[(16u * hl + e) * AL_SS + rl] = hv;
-          scl[(16u * hl + e) * AL_SS + rl] = (f16)(x - (float)hv);
+          for (u32 e = 0; e < 16u; e++) {
+            const float x = __builtin_fmaf((float)(((vr[kt][e >> 3] >> (4u * (e & 7u))) & 15u) | KVQ_HB(AL_V5(kt), e)), vd, vm);
+            vh[e] = (f16)x;
+            vl[e] = (f16)(x - (float)vh[e]);
+          }
+          const h8 ah = *(const LDSP h8 *)(pp + rl * AL_PS + 16u * kt + 8u * hl);
+          const h8 al = *(const LDSP h8 *)(pp + 16u * AL_PS + rl * AL_PS + 16u * kt + 8u * hl);
+          const int bnd = AL_VZQ && c0 + 16u * kt + 15u > pos; /* wave-uniform */
+          const u32 jlo = bnd ? 16u * pg / grp : 0u;
+          const u32 jhi = !bnd ? 0u : (16u * pg + 15u) / grp < T - 1u ? (16u * pg + 15u) / grp : T - 1u;
+          const v8f a0in = acc[0], a1in = acc[1];
+          const u32 key = c0 + 16u * kt + rl;
+          for (u32 jj = jlo; jj <= jhi; jj++) {
+            const int vz = bnd && key > pos + jj; /* a key token jj does not see: V 0 */
+#pragma unroll
+            for (u32 e = 0; e < 16u; e++) {
+              sc[(16u * hl + e) * AL_SS + rl] = vz ? (f16)0.0f : vh[e];
+              scl[(16u * hl + e) * AL_SS + rl] = vz ? (f16)0.0f : vl[e];
+            }
+            __asm__ volatile(IE_WAIT_LDS ::: "memory");
+            const h8 b0 = *(const LDSP h8 *)(sc + rl * AL_SS + 8u * hl);
+            const h8 b1 = *(const LDSP h8 *)(sc + (16u + rl) * AL_SS + 8u * hl);
+            const h8 c0l = *(const LDSP h8 *)(scl + rl * AL_SS + 8u * hl);
+            const h8 c1l = *(const LDSP h8 *)(scl + (16u + rl) * AL_SS + 8u * hl);
+            v8f t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, b0, a0in);
+            t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(al, b0, t0);
+            v8f t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, b1, a1in);
+            t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(al, b1, t1);
+            t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, c0l, t0);
+            t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, c1l, t1);
+            if (!bnd) acc[0] = t0, acc[1] = t1;
+            else
+#pragma unroll
+              for (u32 v = 0; v < 8u; v++) /* rows 8 hl + v (pair 16 pg + 8 hl + v) */
+                if ((16u * pg + 8u * hl + v) / grp == jj) acc[0][v] = t0[v], acc[1][v] = t1[v];
+            __asm__ volatile(IE_WAIT_LDS ::: "memory"); /* the reads before the next pass's writes */
+          }
+          continue;
         }
 #endif
         __asm__ volatile(IE_WAIT_LDS ::: "memory");
@@ -4516,12 +4626,6 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
         acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(al, b0, acc[0]);
         acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, b1, acc[1]);
         acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(al, b1, acc[1]);
-#ifdef IE_KV_Q4
-        const h8 c0l = *(const LDSP h8 *)(scl + rl * AL_SS + 8u * hl);
-        const h8 c1l = *(const LDSP h8 *)(scl + (16u + rl) * AL_SS + 8u * hl);
-        acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, c0l, acc[0]);
-        acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, c1l, acc[1]);
-#endif
         __asm__ volatile(IE_WAIT_LDS ::: "memory"); /* the reads before the next tile's writes */
       }
   }

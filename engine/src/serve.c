@@ -1301,6 +1301,8 @@ static void *engine_main(void *arg) {
     }
     static const char *const env[] = {"IE_KV_Q4", "IE_KV_Q8", "IE_KV_ROT", "IE_MTP_EMBED", "IE_MK"};
     for (size_t i = 0; i < sizeof env / sizeof *env; i++) sb_printf(&sig, "%s=%s|", env[i], getenv(env[i]) ? getenv(env[i]) : "");
+    /* added later: only when set, so the files of the setups before it keep their signature */
+    if (getenv("IE_KV_Q5") && getenv("IE_KV_Q5")[0]) sb_printf(&sig, "IE_KV_Q5=%s|", getenv("IE_KV_Q5"));
     sb_printf(&sig, "gpu=%d|draft=%d", gpu, O.draft > 0);
     const char *gb = getenv("IE_DISK_CACHE_GB");
     if (!gen_disk_open(&GC, dcd, sig.p, gb ? atof(gb) : 100.0, disk_lock)) fprintf(stderr, "disk cache: not with this backend or model\n");

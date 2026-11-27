@@ -162,15 +162,17 @@ static inline __attribute__((always_inline)) void al_q8_pv_tile(const G kvt *vc,
                                                                 u32 pos, u32 c0, u32 kt, u32 kend, u32 pg, u32 grp,
                                                                 u32 T, u32 n_kv, u32 kh, u32 w, u32 hl, u32 rl,
                                                                 v8f acc[2]) {
-  if (tr && c0 + 16u * kt + 15u >= pos) {
+  /* a tree tile, or (AL_VZQ) a tile with masked keys: once per token of the workgroup, with its masked V rows 0 */
+  if (tr ? c0 + 16u * kt + 15u >= pos : AL_VZQ && c0 + 16u * kt + 15u > pos) {
     const u32 jlo = 16u * pg / grp, jhi = (16u * pg + 15u) / grp < T - 1u ? (16u * pg + 15u) / grp : T - 1u;
     const v8f a0in = acc[0], a1in = acc[1];
     for (u32 jj = jlo; jj <= jhi; jj++) {
       const unsigned long key = c0 + 16u * kt + rl < kend ? c0 + 16u * kt + rl : kend - 1u;
-      const unsigned long row = al_q8_trow(tr, jj, (u32)key, pos);
+      const unsigned long row = tr ? al_q8_trow(tr, jj, (u32)key, pos) : key;
       const G u8 *rec = (const G u8 *)vc + (row * n_kv + kh) * 272ul;
-      const u32x4 vrj = *(const G u32x4 *)(rec + 32ul * w + 16ul * hl);
-      const f16 vsj = ((const G f16 *)(rec + 256ul))[w];
+      const int vz = AL_VZQ && c0 + 16u * kt + rl > pos + (tr ? (u32)tr[TR_DEP + jj] : jj); /* a key jj does not see */
+      const u32x4 vrj = vz ? (u32x4)(0u) : *(const G u32x4 *)(rec + 32ul * w + 16ul * hl);
+      const f16 vsj = vz ? (f16)0.0f : ((const G f16 *)(rec + 256ul))[w];
       v8f t0 = a0in, t1 = a1in;
       al_q8_pv_step(vrj, vsj, pp, sc, kt, w, hl, rl, &t0, &t1);
 #pragma unroll

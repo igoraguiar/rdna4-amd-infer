@@ -790,7 +790,8 @@ typedef struct {
   void *kc, *vc;    /* KV cache: kvb bytes per element (2: fp16, the kernels have ie_kv_f16; 4: f32; 1: q8_0, see kvq8) */
   u32 kvb;
   u32 kvq8;         /* the q8_0 KV cache (IE_KV_Q8=1; the kernels have ie_kv_q8, see KVROWP in ie_kernels.c) */
-  u32 kvq4;         /* the 4-bit KV cache (IE_KV_Q4=1; the kernels have ie_kv_q4) */
+  u32 kvq4;         /* the 4-bit KV cache (IE_KV_Q4=1; the kernels have ie_kv_q4); also set for Q5_1 (kvq5) */
+  u32 kvq5;         /* the Q5_1 KV cache (IE_KV_Q5=1; the kernels have ie_kv_q5 and ie_kv_q4: the 4-bit paths plus the fifth bits) */
   size_t kvrowb;    /* bytes of one row (position) of the KV cache of a layer: n_kv heads of hd values */
   float *rcos, *rsin;
   float *ring, *st; /* qwen35 linear attention state (see cpu.c) */
@@ -2467,12 +2468,14 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
   HIP(H.SetDevice(0));
 
   /* IE_KV_Q8=1: the q8_0 KV cache, whose kernels are in NAME_q8.hsaco next to NAME.hsaco (build-win.sh); IE_KV_Q4=1: the
-   * 4-bit KV cache, NAME_q4.hsaco */
-  const char *kqe = getenv("IE_KV_Q8"), *kq4e = getenv("IE_KV_Q4");
+   * 4-bit KV cache, NAME_q4.hsaco; IE_KV_Q5=1: the Q5_1 KV cache, NAME_q5.hsaco */
+  const char *kqe = getenv("IE_KV_Q8"), *kq4e = getenv("IE_KV_Q4"), *kq5e = getenv("IE_KV_Q5");
+  const int kq8on = kqe && kqe[0] == '1', kq4on = kq4e && kq4e[0] == '1', kq5on = kq5e && kq5e[0] == '1';
   char *q8path = NULL;
-  if (kqe && kqe[0] == '1' && kq4e && kq4e[0] == '1') ie_die("IE_KV_Q8=1 and IE_KV_Q4=1: one KV cache format");
-  if ((kqe && kqe[0] == '1') || (kq4e && kq4e[0] == '1')) {
-    const char *sfx = kqe && kqe[0] == '1' ? "_q8.hsaco" : "_q4.hsaco", *vn = kqe && kqe[0] == '1' ? "IE_KV_Q8=1" : "IE_KV_Q4=1";
+  if (kq8on + kq4on + kq5on > 1) ie_die("IE_KV_Q8=1, IE_KV_Q4=1, IE_KV_Q5=1: one KV cache format");
+  if (kq8on || kq4on || kq5on) {
+    const char *sfx = kq8on ? "_q8.hsaco" : kq4on ? "_q4.hsaco" : "_q5.hsaco",
+               *vn = kq8on ? "IE_KV_Q8=1" : kq4on ? "IE_KV_Q4=1" : "IE_KV_Q5=1";
     const size_t hl = strlen(hsaco);
     if (hl < 6 || strcmp(hsaco + hl - 6, ".hsaco")) ie_die("%s: %s is not a .hsaco file", vn, hsaco);
     if (hl >= 9 && !strcmp(hsaco + hl - 9, sfx)) q8path = strdup(hsaco);
@@ -2933,10 +2936,14 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     hipFunction_t f;
     b->kvq8 = H.ModuleGetFunction(&f, b->mod, "ie_kv_q8") == 0;
     b->kvq4 = H.ModuleGetFunction(&f, b->mod, "ie_kv_q4") == 0;
+    b->kvq5 = H.ModuleGetFunction(&f, b->mod, "ie_kv_q5") == 0;
+    if (b->kvq5 && !b->kvq4) ie_die("%s: ie_kv_q5 without ie_kv_q4 (the Q5_1 build is the 4-bit build plus the fifth bits)", hsaco);
     b->kvb = b->kvq8 || b->kvq4 ? 1u : H.ModuleGetFunction(&f, b->mod, "ie_kv_f16") == 0 ? 2u : 4u;
-    if (kqe && kqe[0] == '1' && !b->kvq8) ie_die("IE_KV_Q8=1: %s has no q8 KV kernels", hsaco);
-    if (kq4e && kq4e[0] == '1' && !b->kvq4) ie_die("IE_KV_Q4=1: %s has no 4-bit KV kernels", hsaco);
-    b->kvrowb = b->kvq4   ? (size_t)m->n_kv * (m->hd / 2u + m->hd / 8u)
+    if (kq8on && !b->kvq8) ie_die("IE_KV_Q8=1: %s has no q8 KV kernels", hsaco);
+    if (kq4on && (!b->kvq4 || b->kvq5)) ie_die("IE_KV_Q4=1: %s has no 4-bit KV kernels", hsaco);
+    if (kq5on && !b->kvq5) ie_die("IE_KV_Q5=1: %s has no Q5_1 KV kernels", hsaco);
+    b->kvrowb = b->kvq5   ? (size_t)m->n_kv * (m->hd / 2u + m->hd / 8u + m->hd / 8u)
+                : b->kvq4 ? (size_t)m->n_kv * (m->hd / 2u + m->hd / 8u)
                 : b->kvq8 ? (size_t)m->n_kv * (m->hd + m->hd / 16u)
                           : (size_t)m->n_kv * m->hd * b->kvb;
     b->kv_glob_rowb = b->kvrowb;
@@ -2964,12 +2971,13 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     const char *mki_env = m->arch == ARCH_INKLING2 ? getenv("IE_MK_INKLING") : NULL;
     const int mk_req = mki_env ? (mki_env[0] == '1') : (mk_env && mk_env[0] == '1');
     if (b->kvq4) { /* hd / 2 bytes of nibbles and hd / 32 pairs of fp16 (d, m) per head: value = fmaf(q, d, m) */
+      const char *vn = b->kvq5 ? "IE_KV_Q5=1" : "IE_KV_Q4=1";
       if ((m->arch != ARCH_QWEN35 && m->arch != ARCH_INKLING2 && !m->qk_norm) || m->hd % 32u || m->hd > 256u) /* qwen35, qwen3, inkling2 */
-        ie_die("IE_KV_Q4=1: the 4-bit KV cache is for the qwen35 and qwen3 architectures with head size a multiple of 32 up to 256 (this model: arch %d, head size %u)",
-               (int)m->arch, (unsigned)m->hd);
-      if (mk_req) ie_die("IE_KV_Q4=1 does not work with the megakernel (IE_MK=1 / IE_MK_INKLING=1): its attention reads an fp16 cache");
-      fprintf(stderr, "gpu: KV cache 4 bit (%zu bytes per position and layer, q8_0: %zu, fp16: %zu)\n", b->kvrowb,
-              (size_t)m->n_kv * (m->hd + m->hd / 16u), (size_t)m->n_kv * m->hd * 2u);
+        ie_die("%s: the %s KV cache is for the qwen35 and qwen3 architectures with head size a multiple of 32 up to 256 (this model: arch %d, head size %u)",
+               vn, b->kvq5 ? "Q5_1" : "4-bit", (int)m->arch, (unsigned)m->hd);
+      if (mk_req) ie_die("%s does not work with the megakernel (IE_MK=1 / IE_MK_INKLING=1): its attention reads an fp16 cache", vn);
+      fprintf(stderr, "gpu: KV cache %s (%zu bytes per position and layer, q8_0: %zu, fp16: %zu)\n", b->kvq5 ? "Q5_1" : "4 bit",
+              b->kvrowb, (size_t)m->n_kv * (m->hd + m->hd / 16u), (size_t)m->n_kv * m->hd * 2u);
     }
     if (b->kvq8) {
       /* q8 rows: hd int8 values + hd / 32 fp16 scales per head; the converted kernels are the qwen35 ones */

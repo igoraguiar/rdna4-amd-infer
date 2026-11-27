@@ -152,6 +152,8 @@ MP_KERNEL(const G float *q, const G kvt *kc, const G kvt *vc, G float *part, G f
   const u32 c0 = __builtin_amdgcn_readfirstlane(psg * AL_CH);
   if (c0 >= kend) return; /* workgroup-uniform */
   const int is_tail = __builtin_amdgcn_readfirstlane(tr != (const G u8 *)0 && c0 + AL_CH > pos);
+  /* AL_VZQ: the split with masked keys runs P V per token (the tail loop) without a tree too */
+  const int vz_tail = __builtin_amdgcn_readfirstlane(AL_VZQ && c0 + AL_CH > pos);
   const v8f zero = (v8f)(0.0f);
   const unsigned long pst = pstride;
 
@@ -277,7 +279,7 @@ MP_KERNEL(const G float *q, const G kvt *kc, const G kvt *vc, G float *part, G f
   v8f acc[3][2] = {{zero, zero}, {zero, zero}, {zero, zero}};
   {
     LDSP f16 *sc = (LDSP f16 *)(mp_lds + MP_OFF_SC) + w * (16u * AL_SS);
-    if (!is_tail) {
+    if (!is_tail && !vz_tail) {
 #pragma nounroll
       for (u32 kt = 0; kt < 8u; kt++) {
         if (c0 + 16u * kt >= kend || (AL_DBG & 2)) break;
@@ -319,10 +321,11 @@ MP_KERNEL(const G float *q, const G kvt *kc, const G kvt *vc, G float *part, G f
 #pragma nounroll
           for (u32 jj = 0; jj < T; jj++) {
             const unsigned long key = c0 + 16u * kt + rl < kend ? c0 + 16u * kt + rl : kend - 1u;
-            const unsigned long trow = al_q8_trow(tr, jj, (u32)key, pos);
+            const unsigned long trow = tr ? al_q8_trow(tr, jj, (u32)key, pos) : key;
             const G u8 *trec = (const G u8 *)vc + (trow * n_kv + kh) * 272ul;
-            const u32x4 vrj = *(const G u32x4 *)(trec + 32ul * w + 16ul * hl);
-            const f16 vsj = ((const G f16 *)(trec + 256ul))[w];
+            const int vz = AL_VZQ && c0 + 16u * kt + rl > pos + MP_DJ(jj); /* a key token jj does not see: V 0 */
+            const u32x4 vrj = vz ? (u32x4)(0u) : *(const G u32x4 *)(trec + 32ul * w + 16ul * hl);
+            const f16 vsj = vz ? (f16)0.0f : ((const G f16 *)(trec + 256ul))[w];
             h8 b0, b1;
             v8f vs;
             float w_sc;
