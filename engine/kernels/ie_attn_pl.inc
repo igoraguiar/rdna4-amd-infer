@@ -83,13 +83,51 @@ static inline void pl_deq4(u32 w, u32 sbits, u32 *a, u32 *b) {
 }
 #endif
 
+#ifdef IE_KV_Q4
+/* Eight consecutive values from one 32-value affine block, staged by lane L.
+ * Keep the ring compressed until publish. Four adjacent lanes address the same
+ * scale, minimum and fifth-bit word. */
+typedef struct {
+  u32 nibbles, dm;
+#ifdef IE_KV_Q5
+  u32 high;
+#endif
+} pl_affine8;
+
+static inline pl_affine8 pl_load_affine8(const G u8 *row, u32 L) {
+  pl_affine8 a;
+  a.nibbles = ((const G u32 *)row)[L];
+  a.dm = ((const G u32 *)(row + 128u))[L >> 2];
+#ifdef IE_KV_Q5
+  a.high = kvq_hbw(row, 256u, L >> 2) >> (8u * (L & 3u));
+#endif
+  return a;
+}
+
+static inline h8 pl_deq_affine8(pl_affine8 a) {
+  const pl_h2 dm = __builtin_bit_cast(pl_h2, a.dm);
+  h8 x;
+#pragma unroll
+  for (u32 i = 0; i < 8u; i++) {
+    u32 q = (a.nibbles >> (4u * i)) & 15u;
+#ifdef IE_KV_Q5
+    q |= KVQ_HB(a.high, i);
+#endif
+    x[i] = (f16)__builtin_fmaf((float)q, (float)dm[0], (float)dm[1]);
+  }
+  return x;
+}
+#endif
+
 /* The loaded K/V of one block: a producer thread's share. K: the thread's 8 pieces of 16 bytes (rows of keys, as the
  * cache has them). V: wave wi of the two producer waves has keys 8 wi .. + 7, lane L holds from each of those keys
  * the column pairs (fp16) or quads (q8) cp = L + 32 j: the keys of a column are then in the registers of one lane
  * and go to the transposed V^T in LDS as 16-byte stores (a store of 4 keys of a column per lane would put all 32
  * lanes of a wave on the same banks). */
 typedef struct {
-#ifdef IE_KV_Q8
+#if defined(IE_KV_Q4)
+  pl_affine8 k[8], v[8];
+#elif defined(IE_KV_Q8)
   u32x4 kq[2][2]; /* K: 2 blocks of 32 int8 */
   u32 ks;         /* and their 2 fp16 scales packed (low16 = block 0, high16 = block 1) */
   pl_u2 vq[8];    /* V: 8 contiguous int8 (columns 8 L .. 8 L + 7) per key u = 0..7 */
@@ -101,7 +139,9 @@ typedef struct {
 } pl_slot;
 
 /* The bytes of one (position, KV head) row of the cache. */
-#ifdef IE_KV_Q8
+#if defined(IE_KV_Q4)
+#define PL_ROWB KVR(256u)
+#elif defined(IE_KV_Q8)
 #define PL_ROWB 272u
 #else
 #define PL_ROWB 512u
@@ -111,7 +151,18 @@ typedef struct {
 static inline __attribute__((always_inline)) void pl_load(pl_slot *s, const G u8 *kc, const G u8 *vc, const u32 n_kv, const u32 kh,
                                                           const u32 kend, const u32 b, const u32 pt) {
   const u32 wi = pt >> 5, L = pt & 31u;
-#ifdef IE_KV_Q8
+#if defined(IE_KV_Q4)
+#pragma unroll
+  for (u32 u = 0; u < 8u; u++) {
+    const u32 p = 16u * b + 8u * wi + u;
+    s->k[u] = s->v[u] = (pl_affine8){0};
+    if (p < kend) {
+      const unsigned long off = ((unsigned long)p * n_kv + kh) * PL_ROWB;
+      s->k[u] = pl_load_affine8(kc + off, L);
+      s->v[u] = pl_load_affine8(vc + off, L);
+    }
+  }
+#elif defined(IE_KV_Q8)
   u32 ks_pack = 0u;
 #pragma unroll
   for (u32 i = 0; i < 2u; i++) {
@@ -178,7 +229,24 @@ static inline void pl_transpose8(const u32 *k, u32x4 *ev, u32x4 *od) {
 /* The loaded block to LDS buffer bf: K XOR-swizzled row major, V XOR-swizzled transposed ([column][key]). */
 static inline __attribute__((always_inline)) void pl_publish(const pl_slot *s, const u32 bf, const u32 pt) {
   const u32 wi = pt >> 5, L = pt & 31u;
-#ifdef IE_KV_Q8
+#if defined(IE_KV_Q4)
+  u32x4 values[8];
+#pragma unroll
+  for (u32 u = 0; u < 8u; u++) {
+    *(LDSP h8 *)(pl_k[bf] + pl_k_off(8u * wi + u, L)) = pl_deq_affine8(s->k[u]);
+    values[u] = __builtin_bit_cast(u32x4, pl_deq_affine8(s->v[u]));
+  }
+#pragma unroll
+  for (u32 j = 0; j < 4u; j++) {
+    u32 pairs[8];
+#pragma unroll
+    for (u32 u = 0; u < 8u; u++) pairs[u] = values[u][j];
+    u32x4 ev, od;
+    pl_transpose8(pairs, &ev, &od);
+    *(LDSP u32x4 *)(pl_vt[bf] + pl_vt_off(8u * L + 2u * j, wi)) = ev;
+    *(LDSP u32x4 *)(pl_vt[bf] + pl_vt_off(8u * L + 2u * j + 1u, wi)) = od;
+  }
+#elif defined(IE_KV_Q8)
 #pragma unroll
   for (u32 i = 0; i < 2u; i++) {
     const u32 blk = pt + 64u * i, r = blk >> 3, bi = blk & 7u;
@@ -290,6 +358,31 @@ static inline pl_frag pl_vfrag(u32 bf, u32 col, u32 hl) {
   return *(const LDSP h8 *)(pl_vt[bf] + pl_vt_off(col, hl));
 #endif
 }
+
+#ifdef IE_KV_Q4
+/* Each lane owns a token's column of C, but all columns see the same V.
+ * On a boundary tile issue a WMMA for each distinct valid prefix, then
+ * keep the column for that prefix. Fully visible tiles use one WMMA. */
+static inline v8f pl_pv(pl_frag v, pl_frag p, v8f acc, u32 kb, u32 first, u32 last, u32 rl) {
+  if (kb + 15u <= first) return pl_wmma(v, p, acc);
+  v8f out = acc;
+  for (u32 tp = first > kb ? first : kb; tp <= last && tp < kb + 16u; tp++) {
+    pl_frag masked = v;
+#pragma unroll
+    for (u32 e = 0; e < 16u; e++) {
+      /* pl_pack swaps the middle groups of four. */
+      const u32 key = (e & 3u) + ((e & 4u) << 1) + ((e & 8u) >> 1);
+      if (kb + key > tp) masked[e] = (f16)0;
+    }
+    const v8f sum = pl_wmma(masked, p, acc);
+    if (first + rl == tp || (tp == kb + 15u && first + rl > tp)) out = sum;
+  }
+  return out;
+}
+#define PL_PV(v, p, c) pl_pv(v, p, c, kb, pos0 + t0, kend - 1u, rl)
+#else
+#define PL_PV(v, p, c) pl_wmma(v, p, c)
+#endif
 
 static inline pl_frag pl_qfrag16(const G f16 *q, u32 hl) {
 #if defined(__gfx1100__)
@@ -408,10 +501,13 @@ PL_ATTR KERNEL ie_attn_pl(const G float *q, const G kvt *kc, const G kvt *vc, G 
 #pragma unroll
     for (u32 v = 1; v < 8u; v++) bm = __builtin_fmaxf(bm, s[v]);
     bm = __builtin_fmaxf(bm, pl_xrow(bm));
-    /* Bitwise-exact zero-tile PV skip: when every lane has bm - m < -28 (never true on k == 0 where m = -inf),
+    /* Q4/Q5 keep the softmax updates independent of neighboring query tokens.
+     * For the other formats retain the zero-tile PV skip: when every lane has bm - m < -28 (never true on k == 0 where m = -inf),
      * mn == m, c == 1, every p = exp2f(s[v] - m) < 2^-28 rounds to +0.0h in fp16 (pb == 0), and ps < 8 * 2^-28 = 2^-25
      * < 0.5 ULP of ls >= 1.0f so ls + ps == ls in f32. Skips exp2f, rescale, 16 LDS V^T loads, and 16 WMMAs. */
+#ifndef IE_KV_Q4
     if (__builtin_amdgcn_ballot_w32(!(bm - m < -28.0f)) == 0u) continue;
+#endif
     const float mn = __builtin_fmaxf(m, bm);
     const float c = __builtin_amdgcn_exp2f(m - mn);
     h8 pb;
@@ -437,10 +533,10 @@ PL_ATTR KERNEL ie_attn_pl(const G float *q, const G kvt *kc, const G kvt *vc, G 
       const pl_frag v1 = pl_vfrag(bf, 64u * g + 16u + rl, hl);
       const pl_frag v2 = pl_vfrag(bf, 64u * g + 32u + rl, hl);
       const pl_frag v3 = pl_vfrag(bf, 64u * g + 48u + rl, hl);
-      o[4u * g] = pl_wmma(v0, p, o[4u * g]);
-      o[4u * g + 1u] = pl_wmma(v1, p, o[4u * g + 1u]);
-      o[4u * g + 2u] = pl_wmma(v2, p, o[4u * g + 2u]);
-      o[4u * g + 3u] = pl_wmma(v3, p, o[4u * g + 3u]);
+      o[4u * g] = PL_PV(v0, p, o[4u * g]);
+      o[4u * g + 1u] = PL_PV(v1, p, o[4u * g + 1u]);
+      o[4u * g + 2u] = PL_PV(v2, p, o[4u * g + 2u]);
+      o[4u * g + 3u] = PL_PV(v3, p, o[4u * g + 3u]);
       if (g < 3u) __asm__ volatile("" ::: "memory");
     }
   }
@@ -514,5 +610,6 @@ PL_ATTR KERNEL ie_attn_pl(const G float *q, const G kvt *kc, const G kvt *vc, G 
   }
 }
 
+#undef PL_PV
 #undef pl_wmma
 #endif /* !IE_MEGA && !IE_KV_F32 */

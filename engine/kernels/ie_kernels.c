@@ -9034,9 +9034,8 @@ KERNEL ie_gemv_swiglu1(u32 k0, const G u32 *qw0, const G u16 *qs0, u32 rows0, u3
 /* Prompt chunks of raw blocks on the matrix cores (not in the megakernel). */
 #include "ie_gemm_raw.inc"
 #include "ie_raw_t16.inc"
-/* Prompt-chunk attention at long positions (not in the megakernel; it reads fp16 or q8 KV, so the 4-bit
- * build leaves it out and prompt chunks use ie_attn_fa2 there). */
-#if !defined(IE_KV_Q4) && !defined(IE_SALUKI_ATTN_MP)
+/* Prompt-chunk attention with fp16 or quantized KV (4/5-bit producer on gfx1100). */
+#if !defined(IE_SALUKI_ATTN_MP) && (!defined(IE_KV_Q4) || defined(__gfx1100__))
 #include "ie_attn_pl.inc"
 #endif
 #include "ie_gdn_wmma.inc"

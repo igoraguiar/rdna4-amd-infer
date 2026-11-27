@@ -6448,11 +6448,11 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           static int fa = -1, pl = -1, pl_min = 0, fa_min_env = -2;
           if (fa < 0) {
             fa = !(getenv("IE_ATTN_FA") && getenv("IE_ATTN_FA")[0] == '0');
-            pl = b->has_pl && !(getenv("IE_ATTN_PL") && getenv("IE_ATTN_PL")[0] == '0');
+            pl = !(getenv("IE_ATTN_PL") && getenv("IE_ATTN_PL")[0] == '0');
             pl_min = getenv("IE_ATTN_PL_MIN") ? atoi(getenv("IE_ATTN_PL_MIN")) : 0;
             fa_min_env = getenv("IE_ATTN_FA_MIN") ? atoi(getenv("IE_ATTN_FA_MIN")) : -1;
           }
-          const int pl_ok = pl && b->kvb != 4u && !b->kvq4 && hd == 256u && nhd / nkv <= 6u;
+          const int pl_ok = pl && b->has_pl && b->kvb != 4u && hd == 256u && nhd / nkv <= 6u;
           const int fa_min = fa_min_env >= 0 ? fa_min_env : (pl_ok ? 64 : 1024);
           if (fa && pos + T > (u32)fa_min && nhd / nkv <= 8u && hd % 32u == 0u && hd <= 256u) {
             u32 TT = T;

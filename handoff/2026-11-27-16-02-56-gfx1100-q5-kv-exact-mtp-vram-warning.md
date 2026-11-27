@@ -1,5 +1,34 @@
 # gfx1100: Q5_1 KV cache, exact MTP with quantized KV, startup VRAM warning — next: speed
 
+## Follow-up on prompt speed
+
+Step 1 of the recommendations below is implemented on gfx1100. The Q4 and Q5 modules now export `ie_attn_pl`. Each
+producer lane stages eight compressed values per row, evaluates the affine dequantization in FP32 and rounds to the
+same FP16 operand precision used by FA2. On a causal boundary, the consumer zeros future V entries for each distinct
+visible prefix.
+
+On the same Qwen3.8-27B UD-Q4_K_XL benchmark (32,768 tokens, rotated KV, 1,024-token chunks, draft 0), Q5_1 rose from
+775 to **1,191 tok/s** and Q4 from 777 to **1,192 tok/s**. Decode measured 31.42 and 31.34 ms/token respectively.
+The 2,048-position mean KLD against FP16 KV was 2.99e-4 for Q5 and 7.38e-4 for Q4. Against FA2 with the same
+quantized cache (`IE_ATTN_PL=0 IE_ATTN_FA_MIN=0` for the reference), the means were 2.72e-4 and 4.22e-4.
+
+For both formats, greedy `--draft 5` matched `--draft 0` byte for byte on the 12 chat prompts below plus a
+1,672-token prompt spanning two prefill chunks (13/13 each, prompt caching disabled).
+
+From `engine/`, the direct causal check is reproducible with the following command. Repeat with `q4` in both places.
+The sampled rows matched single-token launches bitwise, including on unaligned boundaries and with peaked scores.
+
+```sh
+LD_LIBRARY_PATH=/opt/rocm/lib OPENBLAS_NUM_THREADS=1 python3 tools/attn_pf_bench.py \
+  --hsaco build-gfx1100/ie_kernels_q5.hsaco --q5 --pos 8199 --T 512 \
+  --kernels fa2,pl --check --check-causal --dist peaked --nogate
+```
+
+The next independent item in the list is the kernel module version check. The next speed item is native WMMA for
+quantized decode.
+
+## Original handoff
+
 Branch `gfx1100-qwen38-poc`. Nothing has been pushed.
 Previous handoff: `2026-11-27-14-31-48-gfx1100-kv-quant.md`. Its plan step 1 (Q5_1) is done. Step 2 (separate K and V
 formats) is moved down the list below, since Q5_1 turned out better than expected. Its "not done" startup warning is done.
