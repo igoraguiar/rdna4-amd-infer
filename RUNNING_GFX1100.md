@@ -105,6 +105,7 @@ cd engine
 | `IE_GEMM_KX=0` (env) | on | Debug: runs prompt GEMMs with the decode arithmetic (`ie_gexp_t`). | Very slow: 95 tok/s prefill. |
 | `IE_KV_GROW=0` (env) | grow | Allocates the whole KV array up front. | Holds VRAM for the full `--ctx` from the start. |
 | `IE_TS2_MIN=N`, `IE_IQ4_TR8_MIN=N` (env) | 5, 4 | Debug: the fewest verify tokens for the Q6_K/Q4_K `_ts2` kernels and the IQ4_XS `_tr8` kernel (fewer tokens use `_tr8` / `_tr`). The defaults were measured on this model with `IE_VERIFY_BENCH=1`. | Every choice gives bitwise the same results. |
+| `IE_SWIGLU1=0`, `IE_MULTI1=0` (env) | on | Debug: one-token gate + up + SwiGLU, and one-token GEMVs of one input (q/k/v, GDN in_proj + beta/alpha), back to separate launches. | The fused launches are bitwise the same and 0.5 ms/token faster. |
 | `IE_NORM_FUSE=1` (env) | off | Folds each RMSNorm into the last workgroup of the GEMV before it (129 fewer launches per token). | Slower on this card: 25.45 vs 24.87 ms/token. |
 
 ### 4.3 Server options (`ie-serve`)
@@ -157,11 +158,11 @@ prompt is a 5,632-token "summarize this document" request. `ie-run` rows use syn
 
 | Configuration | Decode tok/s (mean of 6) | Tokens per step | Cold prefill, 5,632 tokens | Cached repeat | VRAM free after load |
 |---|---:|---:|---:|---:|---:|
-| Launcher default (chunk 1024, no drafts, A2) | **41.8** | 1 | **1,412 tok/s (3.99 s)** | 49 ms | 4.3 GB |
+| Launcher default (chunk 1024, no drafts, A2) | **42.6** | 1 | **1,463 tok/s (3.85 s)** | 48 ms | 4.3 GB |
 | `IE_GEMM_A2=0` (int8 prompt GEMMs) | 40.2 | 1 | 1,137 tok/s (4.95 s) | 51 ms | 4.3 GB |
 | `--chunk 512` | 40.1 | 1 | 1,077 tok/s (5.22 s) | 50 ms | 4.5 GB |
 | `--draft 3` | 87.2 (74-101) | 2.5-3.5 | 1,133 tok/s | 51 ms | 4.1 GB |
-| `--draft 5` (launcher `--draft-pmin 0.45`) | **104.6** (84-124) | 2.9-4.7 | 1,410 tok/s | 50 ms | 4.1 GB |
+| `--draft 5` (launcher `--draft-pmin 0.45`) | **105.1** (85-125) | 2.9-4.7 | 1,461 tok/s | 49 ms | 4.1 GB |
 | `--draft 5 --draft-pmin 0.6` (the engine default) | 101.8 (79-124) | 2.7-4.5 | 1,411 tok/s | 50 ms | 4.1 GB |
 | Q8_0 KV module | 40.0 | 1 | 1,132 tok/s | 51 ms | 4.5 GB |
 | `--ctx 32768` / `--ctx 65536` | 40.1 / 40.1 | 1 | 1,134 / 1,134 tok/s | 49-50 ms | 4.3 GB |
@@ -178,23 +179,24 @@ launches, nontemporal weight loads). At the start of that day: decode 40.1, `--d
 |---|---:|---:|
 | int8 `ie_gemm_kx` (`IE_GEMM_A2=0`) | 1,186 tok/s | 1,212 ms |
 | A2, Q5_K/IQ4_XS only (`IE_GEMM_A2_Q4K=0 IE_GEMM_A2_Q6K=0 IE_GEMM_A2_Q8=0`) | 1,387 tok/s (+17%) | 947 ms |
-| A2, all kinds (default) | **1,457 tok/s (+23%)** | — |
+| A2, all kinds (default) | **1,540 tok/s (+30%)** | — |
 | `IE_Q5K_NATIVE=0` (Q5_K as Q8_0), int8 | 1,256 tok/s | — (decode 33.5 vs 39.5 tok/s, 128 MB VRAM free) |
 | `IE_Q5K_NATIVE=0` + A2 (A2 then covers only IQ4_XS) | 1,320 tok/s | — |
 
-Where the A2 prefill goes (kernel trace, 1,386 ms): `ie_gemm_a5` 1,191 ms (all GEMMs, about 42 T MAC/s,
-70% of the ~60 T MAC/s WMMA peak), Gated DeltaNet ~95 (`ie_gdn_seq_wmma_gnorm` 44, `ie_gdn_wy_wmma` 22,
-`ie_gdn_prep_ring` 17, `ie_gnorm` 7), attention 28, SwiGLU 27, RMSNorm 15. The fp16 activation conversion
-(`ie_q8_f16n`) adds 8.4 ms in total.
+Where the A2 prefill went on 2026-11-27 before the occupancy work (kernel trace, 1,386 ms): `ie_gemm_a5` 1,191 ms
+(all GEMMs, about 42 T MAC/s), Gated DeltaNet ~95, attention 28, SwiGLU 27, RMSNorm 15, `ie_q8_f16n` 8.4. Since then
+`ie_gemm_a5` runs 3 workgroups per WGP (swizzled 40 KiB LDS, 240 VGPRs) and its token tiles are dispatched next to
+each other: 1,457 -> 1,540 tok/s.
 
 ### Long context (`ie-run`, synthetic tokens, A2)
 
 | Prompt | KV | Prefill | Decode after the prompt |
 |---|---|---:|---:|
-| ~0 tokens | fp16 | — | 40.4 tok/s (686 GB/s of weights) |
-| 32,000 tokens | fp16 | 1,155 tok/s (27.7 s) | 32.9 tok/s |
-| 32,000 tokens | Q8_0 | 1,140 tok/s (28.1 s) | 31.9 tok/s |
-| 60,000 tokens (`--ctx 65536`) | fp16 | 989 tok/s (60.7 s) | 28.2 tok/s |
+| ~0 tokens | fp16 | — | 42.5 tok/s |
+| 16,384 tokens | fp16 | 1,427 tok/s (11.5 s) | 39.7 tok/s |
+| 32,000 tokens | fp16 | 1,296 tok/s (24.7 s) | 37.6 tok/s |
+| 32,000 tokens | Q8_0 (2026-11-26 build) | 1,140 tok/s (28.1 s) | 31.9 tok/s |
+| 60,000 tokens (`--ctx 65536`, 2026-11-26 build) | fp16 | 989 tok/s (60.7 s) | 28.2 tok/s |
 
 ### Quality checks (KLD over 2,048 positions vs the int8 path, `IE_GEMM_A2=0`)
 

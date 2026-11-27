@@ -176,9 +176,9 @@ Local RX 7900 XTX measurements for this exact GGUF (2026-11-27; greedy, thinking
 
 | Check | Result |
 |---|---:|
-| Plain decode (launcher default) | 41.8 tok/s |
-| Decode with `--draft 5` (MTP head) | 104.6 tok/s (code 122-124, prose 84-88) |
-| Prefill, launcher default (fp16 prompt GEMMs, 1024-token chunks) | 1,412 tok/s |
+| Plain decode (launcher default) | 42.6 tok/s |
+| Decode with `--draft 5` (MTP head) | 105.1 tok/s (code 123-125, prose 85-88) |
+| Prefill, launcher default (fp16 prompt GEMMs, 1024-token chunks) | 1,463 tok/s |
 | Prefill, `IE_GEMM_A2=0` (int8 prompt GEMMs) | 1,137 tok/s |
 | Repeated prompt, 5,631 tokens cached | 51 ms prefill |
 
