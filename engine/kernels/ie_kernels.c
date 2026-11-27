@@ -2200,6 +2200,12 @@ KERNEL ie_q8_f16n(const G u8 *X, G u32 *xh, u32 nb, u32 nx, u32 xs) {
 static LDS u32 a5_w[A5_R * A5_S] __attribute__((aligned(16)));
 static LDS u32 a5_x[A5_T * A5_S] __attribute__((aligned(16)));
 typedef struct { u32x4 w, w2; u32 h, h2, dd; u16 s; } a5w; /* w2: MAT_Q8's weights 16 .. 31; h2: MAT_Q6K's second high-bits word */
+#ifndef A5_SWZ
+#define A5_SWZ 1
+#endif
+#ifndef A5_NT
+#define A5_NT 0
+#endif
 static inline void a5_bar(void) {
   __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
   __builtin_amdgcn_s_barrier();
@@ -2207,8 +2213,13 @@ static inline void a5_bar(void) {
 }
 static inline __attribute__((always_inline)) void a5_fetchw(a5w *r, u32 s, const G u8 *wq, const G u32 *hw, const G u16 *sw, const G u32 *dd, const u32 kind) {
   const u32 b = 2u * s;
+#if A5_NT /* A5_NT=1: the weight words with nontemporal loads */
+  r->w = __builtin_nontemporal_load((const G u32x4 *)(wq + b * (kind == 2u ? 32u : 16u)));
+  r->w2 = kind == 2u ? __builtin_nontemporal_load((const G u32x4 *)(wq + b * 32u + 16u)) : (u32x4){0u, 0u, 0u, 0u};
+#else
   r->w = *(const G u32x4 *)(wq + b * (kind == 2u ? 32u : 16u));
-  r->w2 = kind == 2u ? *(const G u32x4 *)(wq + b * 32u + 16u) : (u32x4){0u, 0u, 0u, 0u};
+  r->w2 = kind == 2u ? *(const G u32x4 *)(wq + b * 32u + 16u) : (u32x4){0u, 0u, 0u, 0u};
+#endif
   r->h = kind == 5u ? hw[b] : kind == 4u ? hw[2u * b] : 0u;
   r->h2 = kind == 4u ? hw[2u * b + 1u] : 0u;
   r->s = sw[b];
@@ -2304,10 +2315,17 @@ static inline __attribute__((always_inline)) void a5_body(const G u32 *qw, const
                                                           const G u32 *list, const G u32 *offs, u32 np, u32 ys, u32 xdiv,
                                                           const u32 kind, const G u8 *res, u32 rs) {
   const u32 e = list ? __builtin_amdgcn_workgroup_id_y() : 0u;
-  const u32 p0 = list ? offs[e] : __builtin_amdgcn_workgroup_id_y() * A5_T;
+  /* A5_SWZ (dense only): workgroups in dispatch order (x fastest) are remapped so that the token tiles of one row
+   * tile are neighbours: they read the same weights at about the same time (L2), not one pass of the matrix each */
+  u32 wx = __builtin_amdgcn_workgroup_id_x(), wy = __builtin_amdgcn_workgroup_id_y();
+  if (A5_SWZ && !list) {
+    const u32 nx = ngroups_x(), ny = (np + A5_T - 1u) / A5_T, li = wx + wy * nx;
+    wx = li / ny, wy = li % ny;
+  }
+  const u32 p0 = list ? offs[e] : wy * A5_T;
   const u32 p1 = list ? offs[e + 1u] : (p0 + A5_T < np ? p0 + A5_T : np);
   const u32 T = p1 > p0 ? p1 - p0 : 0u;
-  const u32 rbase = __builtin_amdgcn_workgroup_id_x() * A5_R, t0 = __builtin_amdgcn_workitem_id_x(), w = __builtin_amdgcn_readfirstlane(t0 >> 5), l = t0 & 31u;
+  const u32 rbase = wx * A5_R, t0 = __builtin_amdgcn_workitem_id_x(), w = __builtin_amdgcn_readfirstlane(t0 >> 5), l = t0 & 31u;
   const u32 h = l >> 4, rg = w % A5_RG, tg = w / A5_RG;
   const int dqw = w < A5_R * 2u / 32u; /* wave-uniform: this wave dequantizes weights */
   if (T == 0u || rbase >= rows) return;
@@ -6304,7 +6322,7 @@ KERNEL ie_gemv_iq4xsq8_tr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G fl
     for (u32 k = 0; k < GEMV_U; k++) {
       const int ok = ie_lane_blk(l, t + k) < nb;
       const u32 b = ok ? ie_lane_blk(l, t + k) : ie_lane_blk(l, t);
-      const u32x4 w4 = *(const G u32x4 *)(qw + ie_q4_dst_word(r, b, 0u, nb));
+      const u32x4 w4 = GEMV_NTL((const G u32x4 *)(qw + ie_q4_dst_word(r, b, 0u, nb)));
       const u32 wq[4] = {w4.x, w4.y, w4.z, w4.w};
       const Mem qm = {wq};
       const float sc = (float)ddr[(b >> 3) * 2u] * (float)((int)(smr[b] & 63u) - 32);
