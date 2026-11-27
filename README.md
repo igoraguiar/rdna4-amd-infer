@@ -177,12 +177,12 @@ Local RX 7900 XTX measurements for this exact GGUF (2026-11-27; greedy, thinking
 | Check | Result |
 |---|---:|
 | Plain decode (launcher default) | 42.6 tok/s |
-| Decode with `--draft 5` (MTP head) | 105.1 tok/s (code 123-125, prose 85-88) |
+| Decode with `--draft 5` (MTP head) | 103.3 tok/s (code 121-124, prose 80-89); greedy output identical to plain decoding |
 | Prefill, launcher default (fp16 prompt GEMMs, 1024-token chunks) | 1,463 tok/s |
 | Prefill, `IE_GEMM_A2=0` (int8 prompt GEMMs) | 1,137 tok/s |
 | Repeated prompt, 5,631 tokens cached | 51 ms prefill |
 
-The prefill speed comes from native gfx11 WMMA accumulator layouts in the int8 prompt kernels, Q5_K batching and 1024-token chunks. By default the prompt GEMMs run in fp16 (weights dequantized to fp16 in LDS, `IE_GEMM_A2=0` for the int8 kernels), which is not bit-identical to the int8 path (KLD mean 2.0e-4). Speculative decoding is off by default: with `--draft 5`, greedy output differs from plain decoding on 5 of 12 test prompts (plain decoding at chunk 512 vs chunk 1 already differs on 4 of 12), so its fidelity is not settled. Try `sh engine/serve-gfx1100.sh --draft 5`.
+The prefill speed comes from native gfx11 WMMA accumulator layouts in the int8 prompt kernels, Q5_K batching and 1024-token chunks. By default the prompt GEMMs run in fp16 (weights dequantized to fp16 in LDS, `IE_GEMM_A2=0` for the int8 kernels), which is not bit-identical to the int8 path (KLD mean 2.0e-4). Speculative decoding is off by default. Since `AL_VZ` (2026-11-27), greedy output with `--draft 5` is identical to plain decoding on all 12 test prompts (it differed on 7 of 12 before: a gfx11 WMMA rounding effect let masked keys' V rows leak into MTP verify attention). Try `sh engine/serve-gfx1100.sh --draft 5`.
 
 Arithmetic, exact-text generation, short prompts, and retrieval from the longer prompt passed. These are smoke tests and initial performance measurements, not a model-quality evaluation or a peak-performance claim.
 
