@@ -1,0 +1,175 @@
+# gfx1100: Q5_1 KV cache, exact MTP with quantized KV, startup VRAM warning — next: speed
+
+Branch `gfx1100-qwen38-poc`. Nothing has been pushed.
+Previous handoff: `2026-11-27-14-31-48-gfx1100-kv-quant.md`. Its plan step 1 (Q5_1) is done. Step 2 (separate K and V
+formats) is moved down the list below, since Q5_1 turned out better than expected. Its "not done" startup warning is done.
+
+**Recommendation for the next session: work on speed.** The quantized KV caches are now accurate and exact under MTP.
+What they still cost is prefill time: 40% for Q5_1 and 4-bit. They also cost 12-17% decode time at long context. The
+user runs long-context reasoning (`--ctx 163840`, `--reasoning-budget 98304`) with 27B GGUFs such as
+Kvark-Sparkle-1.0-27B Q5_K_M, so prompt speed with the Q5_1 cache is what they feel most.
+
+## Commits this session
+
+| Commit | What |
+|---|---|
+| `5e57cf1` | Q5_1 KV cache (`ie_kernels_q5.hsaco`, `IE_KV_Q5=1`, `make -C engine gfx1100-q5`). `AL_VZQ`: exact `--draft 5` with the q8_0, Q5_1 and 4-bit KV modules. `tools/attn_long_bench.py --q5`. |
+| `8207dee` | Startup warning when the full `--ctx` won't fit in free VRAM (`kv_fit_report` in `src/hip.c`). |
+| this file | Handoff. |
+
+## Q5_1 KV cache (5e57cf1)
+
+- **Layout** (our own; the cache is never shared with llama.cpp): the 4-bit record (hd/2 bytes of nibbles, then hd/32
+  fp16 `(d, m)` pairs) and then hd/32 u32 words of fifth bits. Bit j of word b is bit 4 of value 32 b + j. Values are
+  q = 0..31, d = (max - min)/31, value = fmaf(q, d, m). That is 192 bytes per head for hd 256 (96 for hd 128), 768 per
+  position and layer, 24.6 KB per token on Qwen3.8/Kvark-27B (16 full-attention layers).
+- **How it is built:** `-DIE_KV_Q4 -DIE_KV_Q5`. IE_KV_Q4 stays defined, so every 4-bit path is reused. Each one ORs in
+  `KVQ_HB(word, bit)` (0 in the 4-bit build). `kvq_store` writes the fifth bits with one `__builtin_amdgcn_ballot_w32`.
+  The module has both markers, `ie_kv_q4` and `ie_kv_q5`. The host sets `kvq4` and `kvq5`, so every `!b->kvq4` guard
+  applies to Q5 too: no tree, no `ie_attn_pl`, no megakernel.
+- **Disk prompt cache:** `IE_KV_Q5` is added to the signature only when it is set, so existing cache files keep their
+  signature.
+
+Measured on Qwen3.8-27B UD-Q4_K_XL with the serve-gfx1100.sh env, `--draft 0 --chunk 1024`. KLD is against fp16 KV over
+2,048 random-token positions. Speed is a 32,768-token random prompt plus 128 decoded tokens, after `AL_VZQ`.
+
+| KV module | Bytes per position and layer | KLD mean / max | Same top token | Decode at 32K | Prefill at 32K |
+|---|---:|---|---:|---:|---:|
+| fp16 | 2,048 | — | — | 26.85 ms/token | 1,294 tok/s |
+| q8_0 | 1,088 | 1.71e-4 / 1.46e-3 | 98.58% | 30.29 ms/token | 1,231 tok/s |
+| **Q5_1 + `IE_KV_ROT=1`** | **768** | **2.99e-4 / 3.28e-3** | **97.71%** | **31.47 ms/token** | **775 tok/s** |
+| Q5_1 | 768 | 3.86e-4 / 1.12e-2 | 97.46% | | |
+| 4-bit + `IE_KV_ROT=1` | 640 | 7.33e-4 / 1.20e-2 | 96.53% | 31.34 ms/token | 777 tok/s |
+| 4-bit | 640 | 1.04e-3 / 4.55e-2 | 96.19% | | |
+
+The 4-bit KLD numbers are the same as before this session to every digit (the 4-bit build is unchanged). The previous
+handoff predicted a Q5_1 KLD of ~2-3e-4. With rotation it landed at the top of that range.
+
+## AL_VZQ: exact MTP with quantized KV (5e57cf1)
+
+- **Found:** `--draft 5` vs `--draft 0`, 12 greedy chat answers. Byte-identical: q8_0 6 of 12, 4-bit 5 of 12, Q5_1 4 of
+  12 (fp16: 12 of 12 since `AL_VZ`, d502971). This was never measured before. In `tools/attn_long_bench.py --check`, a
+  token of a chunk differed from the same token alone by ~1e-9 to 7e-9 with every quantized module.
+- **Cause:** the gfx11 WMMA zero leak (memory `gfx1100-wmma-zero-leak`). `AL_VZ` only covered fp16. q8_0 had a second
+  leak: its P V scales by the wave maximum of the 16 keys' block scales, and that maximum included the masked keys. A
+  masked key is a later token's real key in a chunk, but a clamped copy of the last row for a lone token.
+- **Fix (`AL_VZQ`, gfx1100, default 1):** the tile with masked keys runs once per token of the workgroup, with that
+  token's masked V rows 0. For 4-bit/Q5_1 that is the dequantized hi and lo planes, in `al_body`. For q8_0 it is the int8
+  values and the block scale, in `al_q8_pv_tile` and in the tail loop of `ie_attn_long_mp`. The rule uses each token's
+  depth, so it also covers the q8_0 tree path. Tiles without masked keys are untouched (the WMMA order per accumulator is
+  unchanged).
+- **Result:** 12 of 12 for all three modules. The bench shows a token in a chunk is now bitwise the token alone (T 1, 2,
+  4, 6; 3K and 27K positions). Decode cost at 32K: 4-bit 31.02 → 31.34, Q5_1 31.03 → 31.47 ms/token; q8_0 30.41 → 30.29
+  (noise).
+- **Gap:** the bench does not run `ie_attn_long_mp` (2-3 pair groups, the `--draft 5` verify). Only the 12-prompt check
+  covers it.
+
+## Startup VRAM warning (8207dee)
+
+- `kv_fit_report` runs right after the `VRAM free after loading` line. It applies when the KV cache is mapped as it grows
+  (`kv_grow == 1`). With `IE_KV_GROW=0` the full array is allocated at load and fails there.
+- When the full context fits it prints one line. Otherwise it prints a WARNING block: where generation will stop, the
+  format, arrays and bytes per token, need / mapped / still to map, free VRAM, a `--ctx` that fits, and the positions the
+  q8_0, Q5_1 and 4-bit modules would hold (with the env vars that pick them).
+- The estimate counts whole `IE_KV_GROW_STEP` steps (4,096 positions), because a step is what fails. It keeps
+  `IE_KV_FIT_MARGIN_MB` (default 64) spare.
+- **Checked** (fp16 KV, `--ctx 131072`, `--chunk 1024`, 4.25 GB free): it printed 65,536. Prompts of 62,000 and 65,000
+  tokens ran, 66,000 and 69,000 ran out. A 256 MB margin gave 61,440 (one step short).
+- Free VRAM depends on `--chunk`: the engine default of 512 leaves ~180 MB more than 1024 (4.44 vs 4.25 GB). It also
+  moves a little with the compositor. So the printed limit can move by one step between runs.
+
+## Next, in the recommended order
+
+1. **Q5_1/4-bit prompt attention in `ie_attn_pl` (biggest win).** `ie_attn_pl.inc` is compiled out under `IE_KV_Q4`
+   (`kernels/ie_kernels.c`, the `#if !defined(IE_KV_Q4) && !defined(IE_SALUKI_ATTN_MP)` around the include, ~line 9039
+   now). The host gates it with `!b->kvq4` (`src/hip.c`, `pl_ok`, ~line 6455), so prompt chunks fall back to
+   `ie_attn_fa2`: 775 vs 1,231 tok/s (q8) at 32K. Expected: close to q8, so a 100K-token prompt finishes about 2
+   minutes sooner.
+   - `ie_attn_pl` already has an int8 path (`IE_KV_Q8`/`PL_W8`). The 4-bit/Q5 K and V dequantize to f32 exactly (fmaf of
+     q, d, m) and split into an fp16 hi + lo plane, the way `al_body` does it.
+   - Check the zero leak there too (masked V rows 0 in the boundary tile). Compare with fa2 by KLD and with the identity
+     check.
+2. **A version check for kernel modules.** Compile a constant (for example the ABI or a git hash) into every `.hsaco`,
+   and have the host compare it at load. A stale module would then stop with a clear message, not `Memory access fault
+   by GPU ... Page not present`. That happened this week with the Nov 26 q8 module. Today `make gfx1100` does not
+   rebuild `_q8`, `_q4` or `_q5`. Small job.
+3. **`AL_NAT` for quantized K/V in decode.** Native gfx11 WMMA in `ie_attn_long` is fp16-only (`AL_NAT` is under
+   `!IE_KV_QUANT`), so quantized decode at 32K is 12-17% slower than fp16 (30.3-31.5 vs 26.85 ms/token). Convert the
+   4-bit/Q5 and q8 S = K Qᵀ and P V loops to the native layout (`al_n16`, `al_wn`, `al_from_n`). Keep `AL_VZQ` in the
+   native loop (the fp16 one shows how: rows `2 v + hl`). A riskier idea from the previous handoff: compute Q·Kᵀ
+   directly on int8 K with gfx11 int8 WMMA (the same rate as fp16) and skip dequantizing K.
+4. **Separate K and V formats (the previous step 2, now lower).** Q5_1 + rotation is at 3.0e-4 KLD for 70% of q8's
+   memory. K q8_0 + V Q5_1 would be 928 bytes per position and layer, with KLD between the two. It needs separate
+   `KVROWP`/`KVR` for kc and vc and separate host row sizes. Only worth it if the user wants more quality at a given
+   size.
+5. **Verify the hd-128 Q5 path.** `ie_attn_long128.inc` (Qwen3 models) has the Q5 change, but nothing ran it. The bench
+   only does hd 256 (`--hd` other than 256 exits), and no hd-128 GGUF is downloaded (only metadata for Qwen3-4B
+   variants). Download a small Qwen3 GGUF and run the KLD recipe with `ie_kernels_q5.hsaco`. `AL_VZQ` is not in
+   `ie_attn_long128` either: MTP is a qwen35 feature, but chunked decode on Qwen3 would see the same 1-ulp difference.
+6. **Not done on purpose:** a Q5 variant in `build-win.sh` and `tools/build-kernel-variant.sh` (the gfx12/Windows
+   builds). Add it if the user wants Q5_1 there.
+
+Note for the user's Kvark runs: the GGUF's 262,144 context needs room for the KV cache. With Q5_1 next to Kvark's 19 GB
+of weights, the estimate is roughly 130K tokens. The new startup line prints the real number.
+
+## How to measure (scratch scripts may be gone)
+
+The KLD recipe and the speed run are as in the previous handoff, with `--hsaco build-gfx1100/ie_kernels_q5.hsaco` and
+`IE_KV_ROT=1`. Speed: `--ctx 33000 --n 128 --draft 0 --chunk 1024` on a 32,768-token random prompt (seed 2), then
+`| tr '\r' '\n' | grep -a -E '^(prefill|wall):'`.
+
+Decode kernel checks: `LD_LIBRARY_PATH=/opt/rocm/lib python3 tools/attn_long_bench.py --hsaco
+build-gfx1100/ie_kernels_q5.hsaco --q5 --check --pos 3000,27000 --T 1,2,4,6`. All lines should say `bitwise equal:
+True`.
+
+MTP identity check. Save as `fid.py`, then run `python3 -I fid.py IE_KV_Q5=1 IE_KV_ROT=1` (about 8 minutes per module):
+
+```python
+import json,os,subprocess,sys,time,urllib.request,pickle
+ENGINE="/home/igor/opt/rdna4-amd-infer/engine"; S=os.path.dirname(os.path.abspath(__file__))
+prompts=["Write a complete Python implementation of an LRU cache using a doubly linked list and a dict, with docstrings and tests.",
+ "Explain how a CPU branch predictor works, with examples of when it fails.",
+ "Write a C function that parses an IPv4 address string into a uint32_t, handling all error cases.",
+ "Describe the causes and consequences of the French Revolution in about 300 words.",
+ "Write a bash script that finds the 10 largest files under a directory and prints them human-readably.",
+ "Translate into Portuguese and then explain the grammar: 'The committee, having reviewed the proposal, decided to postpone the vote.'",
+ "List the first 20 prime numbers and explain the sieve of Eratosthenes.",
+ "Write a haiku about GPUs, then explain its structure.",
+ "What is the difference between TCP and UDP? Give use cases.",
+ "Write a Rust function that reverses the words of a sentence in place.",
+ "Summarize the plot of Hamlet in five sentences.",
+ "Explain gradient descent to a high school student."]
+KV=dict(x.split("=") for x in sys.argv[1:])
+def serve(opts,port):
+    log=open(f"{S}/fid-{port}.log","w")
+    p=subprocess.Popen(["sh",f"{ENGINE}/serve-gfx1100.sh","--port",str(port),"--no-think",*opts],stdout=log,stderr=log,env=dict(os.environ,**KV))
+    base=f"http://127.0.0.1:{port}"
+    for _ in range(600):
+        try: urllib.request.urlopen(base+"/v1/models",timeout=2); break
+        except Exception: time.sleep(1)
+    out=[]
+    for c in prompts:
+        body={"model":"q","messages":[{"role":"user","content":c}],"max_tokens":256,"temperature":0}
+        r=urllib.request.Request(base+"/v1/chat/completions",json.dumps(body).encode(),{"Content-Type":"application/json"})
+        out.append(json.load(urllib.request.urlopen(r,timeout=900))["choices"][0]["message"]["content"])
+    p.terminate(); p.wait(timeout=60); return out
+a=serve(["--draft","0"],8101); b=serve(["--draft","5","--draft-pmin","0.45"],8102)
+print("identical", sum(x==y for x,y in zip(a,b)), "of", len(a), [x==y for x,y in zip(a,b)])
+```
+
+VRAM warning: start with a large `--ctx` and a short prompt, then `grep -a -E "VRAM free|will stop|  fits "`. To check
+the limit, prefill random prompts just below and just above the printed value. Pass `--chunk 1024`, the launcher's
+value, or free VRAM differs.
+
+## Gotchas
+
+- `engine/kernels/ie_kernels.c` and `engine/Makefile` have CRLF line endings, and line 2436 of ie_kernels.c has a bare
+  LF. Edit them with a script that matches `\r\n`, or the whole file shows up in the diff. This session used a small
+  Python helper: replace exact strings, with `\n` turned into `\r\n` when the file is CRLF, and require exactly one match.
+- Rebuild `gfx1100-q4`, `gfx1100-q5` and `gfx1100-q8` with every `gfx1100` build (memory `gfx1100-kv-modules-stale`).
+- On random tokens the decoded text is binary-looking garbage: use `grep -a`.
+
+## Suggested skills
+
+- `/code-review` on the `ie_attn_pl` 4-bit/Q5 path when it is written (the dequantization, and the masked-row zeroing).
+- `/handoff` at the end of the next session.
