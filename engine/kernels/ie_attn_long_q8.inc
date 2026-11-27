@@ -6,31 +6,12 @@
  *   - S^T = K Q^T: per q8_0 block blk = 0 .. 7 (32 dims), lane (hl, rl) loads the 16 int8 bytes
  *     at 32*blk + 16*hl so BOTH hl=0 and hl=1 belong to block blk and share the same per-key
  *     scale ksc[blk]. Four WMMAs (kb0*qh0, kb0*ql0, kb1*qh1, kb1*ql1) accumulate into fresh
- *     fp32 t = 0, then t[v] (key 8*hl + v) is scaled by that key's fp32 block scale via FMA.
+ *     fp32 t = 0, then each t[v] is scaled by the fp32 block scale of key al_acc_row(v, hl) via FMA.
  *   - O = P V: wave w (0 .. 7) computes output columns 32*w .. 32*w + 31 = ONE single q8_0
  *     block w, so vsc[kt] depends only on key rl (0 .. 15). V int8 bytes transpose once through
  *     sc as a single fp16 plane; per-key vsc[kt] is normalized by the wave's exact power-of-2
  *     exponent (preserving full 22-bit ahs + als fp16 pair dynamic range without subnormal
  *     underflow), folded into P in registers, and accumulated in 4 WMMAs instead of 6.
- *
- * Integration in kernels/ie_kernels.c (keep al_deq8 above intact -- ie_attn_long128.inc uses it!):
- *   1) Right after al_deq8's `#endif` (~L3532):
- *        #include "ie_attn_long_q8.inc"
- *   2) In al_body K decl / load (~L3601-3620), under `#elif defined(IE_KV_Q8)`:
- *        decl:  u32x4 kq[8]; u32x4 ksc4 = (u32x4)(0u);
- *        load:  al_q8_kload(kc, row, n_kv, kh, hl, kq, &ksc4);
- *   3) In al_body S^T = K Q^T (~L3687):
- *        #ifdef IE_KV_Q8
- *        if (kon && !(AL_DBG & 4)) {
- *          const LDSP f16 *qh = (const LDSP f16 *)al_lds, *ql = qh + 16u * AL_QS;
- *          s = al_q8_kqt(kc, kq, ksc4, qh, ql, tr, pos, kb, kend, pg, grp, T, cj, n_kv, kh, hl, rl);
- *        }
- *        #else ... (existing !IE_KV_QUANT and IE_KV_Q4 paths) #endif
- *   4) In al_body O = P V loop (~L3807), replace the IE_KV_Q8 branches with:
- *        #ifdef IE_KV_Q8
- *        al_q8_pv_tile(vc, vr[kt], vsc[kt], pp, sc, tr, pos, c0, kt, kend, pg, grp, T, n_kv, kh, w, hl, rl, acc);
- *        continue;
- *        #endif
  */
 #ifdef IE_KV_Q8
 
@@ -69,27 +50,35 @@ static inline __attribute__((always_inline)) v8f al_q8_kqt_blocks(const u32x4 kq
   v8f s = zero;
 #pragma unroll
   for (u32 blk = 0; blk < 8u; blk++) {
-    const u32 qoff = rl * AL_QS + 32u * blk + 16u * hl;
-    const h8 qh0 = *(const LDSP h8 *)(qh + qoff);
-    const h8 ql0 = *(const LDSP h8 *)(ql + qoff);
-    const h8 qh1 = *(const LDSP h8 *)(qh + qoff + 8u);
-    const h8 ql1 = *(const LDSP h8 *)(ql + qoff + 8u);
-    const h8 kb0 = al_i8_to_h8(kq[blk][0], kq[blk][1]);
-    const h8 kb1 = al_i8_to_h8(kq[blk][2], kq[blk][3]);
-    v8f t = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kb0, qh0, zero);
-    t = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kb0, ql0, t);
-    t = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kb1, qh1, t);
-    t = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kb1, ql1, t);
+#if AL_NAT
+    /* Keep the ready operands of later blocks from spilling this block's native fragments. */
+    __builtin_amdgcn_sched_barrier(0);
+#endif
+    const u32 qoff = rl * AL_QS + 32u * blk;
+    const al_frag qh0 = al_load_frag(qh + qoff, 16u, hl);
+    const al_frag ql0 = al_load_frag(ql + qoff, 16u, hl);
+    const al_frag qh1 = al_load_frag(qh + qoff + 8u, 16u, hl);
+    const al_frag ql1 = al_load_frag(ql + qoff + 8u, 16u, hl);
+    const al_frag kb0 = al_reg_frag(al_i8_to_h8(kq[blk][0], kq[blk][1]), hl);
+    const al_frag kb1 = al_reg_frag(al_i8_to_h8(kq[blk][2], kq[blk][3]), hl);
+    v8f t = al_wmma(kb0, qh0, zero);
+    t = al_wmma(kb0, ql0, t);
+    t = al_wmma(kb1, qh1, t);
+    t = al_wmma(kb1, ql1, t);
     const u32 kw = ksc4[blk >> 1];
     const float my_ks = (float)__builtin_bit_cast(f16, (u16)((blk & 1u) ? (kw >> 16) : kw));
 #pragma unroll
     for (u32 v = 0; v < 8u; v++) {
-      const float s0 = I2F(__builtin_amdgcn_readlane(F2I(my_ks), (int)v));
-      const float s1 = I2F(__builtin_amdgcn_readlane(F2I(my_ks), (int)(8u + v)));
+      const float s0 = I2F(__builtin_amdgcn_readlane(F2I(my_ks), (int)al_acc_row(v, 0u)));
+      const float s1 = I2F(__builtin_amdgcn_readlane(F2I(my_ks), (int)al_acc_row(v, 1u)));
       s[v] = __builtin_fmaf(t[v], hl ? s1 : s0, s[v]);
     }
   }
+#if AL_NAT
+  return al_from_n(s); /* softmax reduces the keys in the original order */
+#else
   return s;
+#endif
 }
 
 static inline __attribute__((always_inline)) v8f al_q8_kqt(const G kvt *kc, u32x4 kq[8], u32x4 ksc4,
@@ -110,13 +99,41 @@ static inline __attribute__((always_inline)) v8f al_q8_kqt(const G kvt *kc, u32x
   return al_q8_kqt_blocks(kq, ksc4, qh, ql, hl, rl);
 }
 
+static inline __attribute__((always_inline)) void al_q8_pv_accum(al_frag b0, al_frag b1, v8f vs, float w_sc,
+                                                                const LDSP f16 *pp, u32 kt, u32 hl, u32 rl,
+                                                                u32 vmask, v8f *acc0, v8f *acc1) {
+  const v8f zero = (v8f)(0.0f);
+  const h8 ah = *(const LDSP h8 *)(pp + rl * AL_PS + 16u * kt + 8u * hl);
+  const h8 al = *(const LDSP h8 *)(pp + 16u * AL_PS + rl * AL_PS + 16u * kt + 8u * hl);
+  h8 ahs, als;
+#pragma unroll
+  for (u32 e = 0; e < 8u; e++) {
+    const float p_sc = ((float)ah[e] + (float)al[e]) * vs[e];
+    const f16 hv = (f16)p_sc;
+    ahs[e] = hv;
+    als[e] = (f16)(p_sc - (float)hv);
+  }
+  const al_frag ph = al_reg_frag(ahs, hl), pl = al_reg_frag(als, hl);
+  v8f t0 = al_wmma(ph, b0, zero);
+  v8f t1 = al_wmma(ph, b1, zero);
+  if (!(AL_DBG & 16)) {
+    t0 = al_wmma(pl, b0, t0);
+    t1 = al_wmma(pl, b1, t1);
+  }
+#pragma unroll
+  for (u32 v = 0; v < 8u; v++) {
+    if (!(vmask & (1u << v))) continue;
+    (*acc0)[v] = __builtin_fmaf(t0[v], w_sc, (*acc0)[v]);
+    (*acc1)[v] = __builtin_fmaf(t1[v], w_sc, (*acc1)[v]);
+  }
+}
+
 /* Single-plane V^T transpose + 4-WMMA P V step for one 16-key tile kt and wave w's q8_0 block w.
  * Power-of-2 wave-exponent scaling maps max |vsc| into [1024, 2048) bit-exactly (mantissa untouched,
  * inv_w * w_sc == 1.0f), keeping p_sc = P * (vsc * inv_w) safely below fp16 max (<= 2048 < 65504)
  * while lifting small vsc out of fp16 subnormals so (ahs, als) retains full 22-bit precision. */
 static inline __attribute__((always_inline)) void al_q8_pv_step(u32x4 vrk, f16 vsck, const LDSP f16 *pp, LDSP f16 *sc,
                                                                 u32 kt, u32 w, u32 hl, u32 rl, v8f *acc0, v8f *acc1) {
-  const v8f zero = (v8f)(0.0f);
   const h8 vh0 = al_i8_to_h8(vrk[0], vrk[1]);
   const h8 vh1 = al_i8_to_h8(vrk[2], vrk[3]);
   const float vsm = wave_max_pos(hl == 0u ? __builtin_fabsf((float)vsck) : 0.0f);
@@ -130,30 +147,10 @@ static inline __attribute__((always_inline)) void al_q8_pv_step(u32x4 vrk, f16 v
   }
   if (hl == 0u) al_q8_vs[w][rl] = (float)vsck * inv_w;
   __asm__ volatile(IE_WAIT_LDS ::: "memory");
-  const h8 b0 = *(const LDSP h8 *)(sc + rl * AL_SS + 8u * hl);
-  const h8 b1 = *(const LDSP h8 *)(sc + (16u + rl) * AL_SS + 8u * hl);
-  const h8 ah = *(const LDSP h8 *)(pp + rl * AL_PS + 16u * kt + 8u * hl);
-  const h8 al = *(const LDSP h8 *)(pp + 16u * AL_PS + rl * AL_PS + 16u * kt + 8u * hl);
+  const al_frag b0 = al_load_frag(sc + rl * AL_SS, 8u, hl);
+  const al_frag b1 = al_load_frag(sc + (16u + rl) * AL_SS, 8u, hl);
   const v8f vs = *(const LDSP v8f *)(&al_q8_vs[w][8u * hl]);
-  h8 ahs, als;
-#pragma unroll
-  for (u32 e = 0; e < 8u; e++) {
-    const float p_sc = ((float)ah[e] + (float)al[e]) * vs[e];
-    const f16 hv = (f16)p_sc;
-    ahs[e] = hv;
-    als[e] = (f16)(p_sc - (float)hv);
-  }
-  v8f t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ahs, b0, zero);
-  v8f t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ahs, b1, zero);
-  if (!(AL_DBG & 16)) {
-    t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(als, b0, t0);
-    t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(als, b1, t1);
-  }
-#pragma unroll
-  for (u32 v = 0; v < 8u; v++) {
-    (*acc0)[v] = __builtin_fmaf(t0[v], w_sc, (*acc0)[v]);
-    (*acc1)[v] = __builtin_fmaf(t1[v], w_sc, (*acc1)[v]);
-  }
+  al_q8_pv_accum(b0, b1, vs, w_sc, pp, kt, hl, rl, 0xffu, acc0, acc1);
   __asm__ volatile(IE_WAIT_LDS ::: "memory");
 }
 
@@ -177,7 +174,7 @@ static inline __attribute__((always_inline)) void al_q8_pv_tile(const G kvt *vc,
       al_q8_pv_step(vrj, vsj, pp, sc, kt, w, hl, rl, &t0, &t1);
 #pragma unroll
       for (u32 v = 0; v < 8u; v++)
-        if ((16u * pg + 8u * hl + v) / grp == jj) acc[0][v] = t0[v], acc[1][v] = t1[v];
+        if ((16u * pg + al_acc_row(v, hl)) / grp == jj) acc[0][v] = t0[v], acc[1][v] = t1[v];
     }
     return;
   }

@@ -848,7 +848,7 @@ void ie_saluki_attn_long_mp_tr(const G float *q, const G kvt *kc, const G kvt *v
         mp_q8_vprep(vr_cur, vsc_cur, sc, w, hl, rl, &b0, &b1, &vs, &w_sc);
 #pragma unroll
         for (u32 pg = 0; pg < 3u; pg++)
-          mp_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, 0xffu,
+          al_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, 0xffu,
                          &acc[pg][0], &acc[pg][1]);
         __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
         vr_cur = vr_nxt; vsc_cur = vsc_nxt;
@@ -881,7 +881,7 @@ void ie_saluki_attn_long_mp_tr(const G float *q, const G kvt *kc, const G kvt *v
 #pragma unroll
                 for (u32 v = 0; v < 8u; v++)
                   if ((16u * pg + 8u * hl + v) / grp == jj) vmask |= 1u << v;
-                mp_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, vmask,
+                al_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, vmask,
                                &acc[pg][0], &acc[pg][1]);
               }
             }
@@ -892,7 +892,7 @@ void ie_saluki_attn_long_mp_tr(const G float *q, const G kvt *kc, const G kvt *v
           mp_q8_vprep(vr_cur, vsc_cur, sc, w, hl, rl, &b0, &b1, &vs, &w_sc);
 #pragma unroll
           for (u32 pg = 0; pg < 3u; pg++)
-            mp_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, 0xffu,
+            al_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, 0xffu,
                            &acc[pg][0], &acc[pg][1]);
           __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
         }
@@ -3208,7 +3208,7 @@ static inline __attribute__((always_inline)) void r8_attn_mp_body(
         mp_q8_vprep(vr0, vsc0, sc, w, hl, rl, &b0, &b1, &vs, &w_sc);
 #pragma unroll
         for (u32 pg = 0; pg < 3u; pg++)
-          mp_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, 0xffu,
+          al_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, 0xffu,
                          &acc[pg][0], &acc[pg][1]);
         __builtin_amdgcn_sched_barrier(0);
         vr0 = vr_nxt; vsc0 = vsc_nxt;
@@ -3236,7 +3236,7 @@ static inline __attribute__((always_inline)) void r8_attn_mp_body(
 #pragma unroll
                 for (u32 v = 0; v < 8u; v++)
                   if ((16u * pg + 8u * hl + v) / grp == jj) vmask |= 1u << v;
-                mp_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, vmask,
+                al_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, vmask,
                                &acc[pg][0], &acc[pg][1]);
               }
             }
@@ -3251,7 +3251,7 @@ static inline __attribute__((always_inline)) void r8_attn_mp_body(
           mp_q8_vprep(vrc, vscc, sc, w, hl, rl, &b0, &b1, &vs, &w_sc);
 #pragma unroll
           for (u32 pg = 0; pg < 3u; pg++)
-            mp_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, 0xffu,
+            al_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, 0xffu,
                            &acc[pg][0], &acc[pg][1]);
           __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
         }

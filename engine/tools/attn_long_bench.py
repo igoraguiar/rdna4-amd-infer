@@ -285,6 +285,7 @@ def main():
     ap.add_argument("--grp", type=int, default=6)
     ap.add_argument("--hd", type=int, default=256)
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--check-tree", action="store_true", help="compare a Q8 branch verify with each node's ancestor path")
     ap.add_argument("--time", action="store_true")
     ap.add_argument("--gate", action="store_true", help="fuse the output gate")
     ap.add_argument("--oq", action="store_true", help="fuse the Q8 copy of the output")
@@ -296,6 +297,7 @@ def main():
     ap.add_argument("--g", type=int, default=8, help="splits per merge group (AL_G of the kernel build)")
     ap.add_argument("--pgloop", action="store_true", help="ie_attn_long: every pair group in one workgroup per split")
     ap.add_argument("--early", action="store_true", help="time ie_attn_long_e (the V loads first) instead of ie_attn_long")
+    ap.add_argument("--mp", action="store_true", help="use ie_attn_long_mp for Q8 chunks with 2 or 3 pair groups")
     ap.add_argument("--engkv", type=int, default=0, help="time with K/V arrays mapped as the engine's growing cache "
                     "for a context of this many positions (4096-position steps over all arrays)")
     ap.add_argument("--chunk", type=int, default=4, help="--engkv: MiB per physical chunk (IE_KV_CHUNK_MB)")
@@ -303,6 +305,10 @@ def main():
     ap.add_argument("--hostpin", type=float, default=0.0, help="GB of pinned host memory (hipHostMalloc, 256 MB pieces) first")
     ap.add_argument("--hog", type=float, default=0.0, help="GB of other device memory allocated (256 MB pieces, set) before the KV")
     a = ap.parse_args()
+    if a.mp and (not a.q8 or a.q4 or a.q5 or a.early or a.pgloop or "long" not in a.kernels.split(",")):
+        ap.error("--mp requires --q8 and the default long-kernel launch geometry")
+    if a.check_tree and (not a.q8 or a.q4 or a.q5 or a.pgloop or "long" not in a.kernels.split(",")):
+        ap.error("--check-tree requires --q8 and the long kernel")
     global KSCALE
     KSCALE = a.kscale
     if a.hd != 256:
@@ -421,11 +427,11 @@ def run_case(a, mod, pos, T):
                   oqb["kv"] if a.oq else None, gate_arg, gstride, qst, ost, oqst, gst, pst, T, nb, spw)
         launch(mod, "ie_attn_kv", n_kv * ngs * nb, 1, ar)
 
-    def run_long(tok0=0, T_=None, kcb=None, vcb=None, outb=None, oqbuf=None, stream=None):
+    def run_long(tok0=0, T_=None, kcb=None, vcb=None, outb=None, stream=None, position=None, tree=None):
         """tokens tok0 .. tok0 + T_ - 1 of the chunk (the pointers shifted as the host does)."""
         T_ = T if T_ is None else T_
         kcb, vcb, outb = kcb or kc, vcb or vc, outb or ob["long"]
-        p0 = pos + tok0
+        p0 = pos + tok0 if position is None else position
         ke = p0 + T_
         smx = (ke - 1) // AL_CH + 1
         npr = grp * T_
@@ -443,8 +449,11 @@ def run_case(a, mod, pos, T):
         npga, nwgp = (npg_ | 0x8000, 1) if a.pgloop and npg_ > 1 else (npg_, npg_)
         ar = Args((qb, tok0 * qst), kcb, vcb, (part_new, tok0 * pst_new * 4), (outb, tok0 * ost), p0, n_head, n_kv, T_, npga,
                   (cnt, tok0 * n_head * 4), (gcnt, tok0 * n_head * gmax * 4), gmax, (oqb["long"], tok0 * oqst) if a.oq else None,
-                  (gb, gtoff + tok0 * gst) if a.gate else None, gstride, qst, ost, oqst, gst, pst_new, None)  # tr: no tree
-        launch(mod, "ie_attn_long_e" if a.early else "ie_attn_long", n_kv * smx * nwgp, 1, ar, stream)
+                  (gb, gtoff + tok0 * gst) if a.gate else None, gstride, qst, ost, oqst, gst, pst_new, tree)
+        kernel = "ie_attn_long_e" if a.early else "ie_attn_long"
+        if a.mp and 2 <= npg_ <= 3:
+            kernel, nwgp = "ie_attn_long_mp", 1
+        launch(mod, kernel, n_kv * smx * nwgp, 1, ar, stream)
 
     def fetch(name):
         return ob[name].get(np.float32, T * ost // 4).reshape(T, ost // 4)[:, : n_head * hd].reshape(T, n_head, hd)
@@ -514,6 +523,38 @@ def run_case(a, mod, pos, T):
                     y = oqo[j * oqst : j * oqst + 32 * nbq].astype(np.int32)
                     d = max(d, int(np.abs(x - y).max()))
                 print("  oq (int8 values) max |new - old| = %d" % d)
+
+    if a.check_tree:
+        # Same depth and ancestor fields as tree_table() in hip.c. Each pair of siblings
+        # has the same position and distinct physical K/V rows.
+        paths = []
+        table = np.zeros(384, dtype=np.uint8)
+        for j in range(T):
+            path = paths[(j - 1) // 2] + [j] if j else [0]
+            paths.append(path)
+            table[j] = len(path) - 1
+            table[16 + 16 * j : 16 + 16 * j + len(path)] = path
+        table[368] = T
+        tree = Buf(table.nbytes)
+        tree.put(table)
+        empty = np.full(T * ost // 4, np.nan, dtype=np.float32)
+        ob["long"].put(empty)
+        run_long(tree=tree)
+        sync()
+        full = fetch("long")
+        if not np.isfinite(full).all():
+            sys.exit("nonfinite tree output")
+        packed_k, packed_v = Buf(kvbytes(kend)), Buf(kvbytes(kend))
+        for j, path in enumerate(paths):
+            rows = np.r_[np.arange(pos), pos + np.array(path)]
+            packed_k.put(Kd.reshape(kend, n_kv, -1)[rows])
+            packed_v.put(Vd.reshape(kend, n_kv, -1)[rows])
+            ob["long"].put(empty)
+            run_long(tok0=j, T_=1, kcb=packed_k, vcb=packed_v, position=pos + len(path) - 1)
+            sync()
+            if not np.array_equal(fetch("long")[j].view(np.uint32), full[j].view(np.uint32)):
+                sys.exit("tree node %d differs from its ancestor path at pos %d" % (j, pos))
+        print("tree: pos %d T %d, all nodes bitwise equal to their ancestor paths" % (pos, T))
 
     if a.time:
         bytes_kv = 2 * kend * n_kv * krow

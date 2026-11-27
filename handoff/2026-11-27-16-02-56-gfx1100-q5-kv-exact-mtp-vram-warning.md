@@ -36,7 +36,47 @@ On gfx1100, FP16, FP32, Q8, Q4 and Q5 all completed a tiny Qwen35 decode. The ho
 module and an ABI-0 fixture. The optional Saluki (explicit and automatic), Inkling, megakernel and vision loaders
 also rejected the ABI-0 fixture. All nine gfx1201 auxiliary modules cross-built and exported the four-byte ABI symbol.
 
-The next recommendation is step 3, native WMMA for quantized decode.
+## Follow-up on quantized decode
+
+Step 3 extends native gfx11 WMMA to the 256-dimensional Q4, Q5_1 and Q8_0 decode kernels, including the early V-load
+variant and Q8 multi-pair verification. The score accumulator returns to contiguous key rows before softmax so its
+reduction order is preserved. The weighted V sum writes partials directly from native row `2*v + hl`. The same row
+mapping selects each token's result on a causal or tree boundary. Q8 excludes masked block scales as well as V values.
+A compiler scheduling barrier between Q8 score blocks keeps their native operands within the register budget. The
+compiled Q8 long, early-load and multi-pair kernels use 174, 183 and 225 VGPRs respectively, with zero scratch bytes
+per lane in all three.
+
+The RX 7900 XTX measurements below use Qwen3.8-27B UD-Q4_K_XL, a 32,768-token prompt, 1,024-token prefill chunks
+and 128 tokens of plain decode. Q4 and Q5 used rotated KV. Each format produced the same 128 token IDs with both
+modules. FP16 KV measured 26.82 ms/token in the same run configuration.
+
+| KV cache | Previous decode (ms/token) | Native decode (ms/token) | Previous → native attention (µs/layer) |
+|---|---:|---:|---:|
+| Q4 | 31.34 | 27.12 | 490 → 193 |
+| Q5_1 | 31.43 | 27.57 | 520 → 235 |
+| Q8_0 | 30.26 | 26.45 | 408 → 162 |
+
+The kernel timings use `attn_long_bench.py --pos 32768 --T 1 --layers 8 --reps 64 --gate --oq --kernels long --time`.
+Q8 multi-pair attention at six tokens fell from 882 to 346 µs/layer with `--mp`. The 116 seeded comparisons matched
+the previous modules bitwise, including the early-load path, split chunks and Q8 multi-pair verification. A separate
+Q8 tree check matched all 140 nodes to their ancestor paths across 20 combinations of position and chunk size.
+
+Greedy `--draft 5` and `--draft 0` produced byte-identical answers on all 13 chat prompts for each format
+(39/39, prompt cache disabled). Q8 used unrotated KV with the launcher's tree settings. The gfx1100 regression
+suite passed. The gfx1201 Q4, Q5, Q8 and Saluki modules also cross-compiled.
+
+The benchmark now supports the production Q8 multi-pair dispatch with `--mp`. For a branched verify,
+`--check-tree` compares every node bitwise with a single-token launch over its compacted ancestor path.
+Run from `engine/` on the RX 7900 XTX.
+
+```sh
+LD_LIBRARY_PATH=/opt/rocm/lib OPENBLAS_NUM_THREADS=1 python3 tools/attn_long_bench.py \
+  --hsaco build-gfx1100/ie_kernels_q8.hsaco --q8 --kernels long --mp --check --check-tree \
+  --pos 15,127,1022,3001 --T 2,4,6,8,15 --dist peaked --gate --oq
+```
+
+Step 4, independent K and V formats, is conditional on wanting a different quality/memory tradeoff.
+Step 5 is verification of Q5 at head dimension 128.
 
 ## Original handoff
 

@@ -33,7 +33,7 @@ static LDS u32 mp_last[48];
 /* 2-pass 16x16 wave-private V^T transpose + power-of-2 wave-exponent normalization for one 16-key tile.
  * Produces (b0, b1, vs, w_sc) bitwise identical to al_q8_pv_step while using half the LDS scratch (16x16 vs 32x16). */
 static inline __attribute__((always_inline)) void mp_q8_vprep(u32x4 vrk, f16 vsck, LDSP f16 *sc, u32 w, u32 hl, u32 rl,
-                                                              h8 *b0_out, h8 *b1_out, v8f *vs_out, float *w_sc_out) {
+                                                              al_frag *b0_out, al_frag *b1_out, v8f *vs_out, float *w_sc_out) {
   const h8 vh0 = al_i8_to_h8(vrk[0], vrk[1]);
   const h8 vh1 = al_i8_to_h8(vrk[2], vrk[3]);
   const float vsm = wave_max_pos(hl == 0u ? __builtin_fabsf((float)vsck) : 0.0f);
@@ -49,7 +49,7 @@ static inline __attribute__((always_inline)) void mp_q8_vprep(u32x4 vrk, f16 vsc
     al_q8_vs[w][rl] = (float)vsck * inv_w;
   }
   __asm__ volatile(IE_WAIT_LDS ::: "memory");
-  *b0_out = *(const LDSP h8 *)(sc + rl * AL_SS + 8u * hl);
+  *b0_out = al_load_frag(sc + rl * AL_SS, 8u, hl);
   *vs_out = *(const LDSP v8f *)(&al_q8_vs[w][8u * hl]);
   __asm__ volatile(IE_WAIT_LDS ::: "memory");
   if (hl == 1u) {
@@ -60,36 +60,8 @@ static inline __attribute__((always_inline)) void mp_q8_vprep(u32x4 vrk, f16 vsc
     }
   }
   __asm__ volatile(IE_WAIT_LDS ::: "memory");
-  *b1_out = *(const LDSP h8 *)(sc + rl * AL_SS + 8u * hl);
+  *b1_out = al_load_frag(sc + rl * AL_SS, 8u, hl);
   __asm__ volatile(IE_WAIT_LDS ::: "memory");
-}
-
-static inline __attribute__((always_inline)) void mp_q8_pv_accum(h8 b0, h8 b1, v8f vs, float w_sc, const LDSP f16 *pp,
-                                                                 u32 kt, u32 hl, u32 rl, u32 vmask, v8f *acc0, v8f *acc1) {
-  const v8f zero = (v8f)(0.0f);
-  const h8 ah = *(const LDSP h8 *)(pp + rl * AL_PS + 16u * kt + 8u * hl);
-  const h8 al = *(const LDSP h8 *)(pp + 16u * AL_PS + rl * AL_PS + 16u * kt + 8u * hl);
-  h8 ahs, als;
-#pragma unroll
-  for (u32 e = 0; e < 8u; e++) {
-    const float p_sc = ((float)ah[e] + (float)al[e]) * vs[e];
-    const f16 hv = (f16)p_sc;
-    ahs[e] = hv;
-    als[e] = (f16)(p_sc - (float)hv);
-  }
-  v8f t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ahs, b0, zero);
-  v8f t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ahs, b1, zero);
-  if (!(AL_DBG & 16)) {
-    t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(als, b0, t0);
-    t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(als, b1, t1);
-  }
-#pragma unroll
-  for (u32 v = 0; v < 8u; v++) {
-    if (vmask & (1u << v)) {
-      (*acc0)[v] = __builtin_fmaf(t0[v], w_sc, (*acc0)[v]);
-      (*acc1)[v] = __builtin_fmaf(t1[v], w_sc, (*acc1)[v]);
-    }
-  }
 }
 
 static inline __attribute__((always_inline)) void mp_load_q_lds(const G float *q, u32 pg, u32 npair, u32 grp, u32 kh,
@@ -291,14 +263,14 @@ MP_KERNEL(const G float *q, const G kvt *kc, const G kvt *vc, G float *part, G f
           vr_nxt = *(const G u32x4 *)(nrec + 32ul * w + 16ul * hl);
           vsc_nxt = ((const G f16 *)(nrec + 256ul))[w];
         }
-        h8 b0, b1;
+        al_frag b0, b1;
         v8f vs;
         float w_sc;
         mp_q8_vprep(vr_cur, vsc_cur, sc, w, hl, rl, &b0, &b1, &vs, &w_sc);
 #pragma unroll
         for (u32 pg = 0; pg < 3u; pg++) {
           if (pg < npg)
-            mp_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, 0xffu,
+            al_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, 0xffu,
                            &acc[pg][0], &acc[pg][1]);
         }
         __asm__ volatile(IE_WAIT_LDS ::: "memory");
@@ -326,7 +298,7 @@ MP_KERNEL(const G float *q, const G kvt *kc, const G kvt *vc, G float *part, G f
             const int vz = AL_VZQ && c0 + 16u * kt + rl > pos + MP_DJ(jj); /* a key token jj does not see: V 0 */
             const u32x4 vrj = vz ? (u32x4)(0u) : *(const G u32x4 *)(trec + 32ul * w + 16ul * hl);
             const f16 vsj = vz ? (f16)0.0f : ((const G f16 *)(trec + 256ul))[w];
-            h8 b0, b1;
+            al_frag b0, b1;
             v8f vs;
             float w_sc;
             mp_q8_vprep(vrj, vsj, sc, w, hl, rl, &b0, &b1, &vs, &w_sc);
@@ -336,22 +308,22 @@ MP_KERNEL(const G float *q, const G kvt *kc, const G kvt *vc, G float *part, G f
                 u32 vmask = 0u;
 #pragma unroll
                 for (u32 v = 0; v < 8u; v++)
-                  if ((16u * pg + 8u * hl + v) / grp == jj) vmask |= 1u << v;
-                mp_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, vmask,
+                  if ((16u * pg + al_acc_row(v, hl)) / grp == jj) vmask |= 1u << v;
+                al_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, vmask,
                                &acc[pg][0], &acc[pg][1]);
               }
             }
             __asm__ volatile(IE_WAIT_LDS ::: "memory");
           }
         } else {
-          h8 b0, b1;
+          al_frag b0, b1;
           v8f vs;
           float w_sc;
           mp_q8_vprep(vr_cur, vsc_cur, sc, w, hl, rl, &b0, &b1, &vs, &w_sc);
 #pragma unroll
           for (u32 pg = 0; pg < 3u; pg++) {
             if (pg < npg)
-              mp_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, 0xffu,
+              al_q8_pv_accum(b0, b1, vs, w_sc, (const LDSP f16 *)mp_lds + pg * MP_PG_HALVES, kt, hl, rl, 0xffu,
                              &acc[pg][0], &acc[pg][1]);
           }
           __asm__ volatile(IE_WAIT_LDS ::: "memory");
@@ -368,7 +340,7 @@ MP_KERNEL(const G float *q, const G kvt *kc, const G kvt *vc, G float *part, G f
     if (pg < npg) {
 #pragma unroll
       for (u32 v = 0; v < 8u; v++) {
-        const u32 pi = 16u * pg + 8u * hl + v;
+        const u32 pi = 16u * pg + al_acc_row(v, hl);
         if (pi < npair) {
           const u32 j = pi / grp, h = kh * grp + pi % grp;
           if (c0 <= pos + MP_DJ(j)) {
