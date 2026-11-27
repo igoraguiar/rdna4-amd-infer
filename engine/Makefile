@@ -246,7 +246,10 @@ gfx1100:
 gfx1100-q8: gfx1100
 	$(MAKE) B=build-gfx1100 GPU_ARCH=gfx1100 GPU_CC=$(ROCM_PATH)/bin/amdclang GPU_LD=$(ROCM_PATH)/lib/llvm/bin/ld.lld build-gfx1100/ie_kernels_q8.hsaco
 
-.PHONY: gfx1100 gfx1100-q8
+gfx1100-q4: gfx1100
+	$(MAKE) B=build-gfx1100 GPU_ARCH=gfx1100 GPU_CC=$(ROCM_PATH)/bin/amdclang GPU_LD=$(ROCM_PATH)/lib/llvm/bin/ld.lld build-gfx1100/ie_kernels_q4.hsaco
+
+.PHONY: gfx1100 gfx1100-q8 gfx1100-q4
 
 gfx1100-check: gfx1100
 	$(MAKE) B=build-gfx1100 GPU_ARCH=gfx1100 GPU_CC=$(ROCM_PATH)/bin/amdclang GPU_LD=$(ROCM_PATH)/lib/llvm/bin/ld.lld build-gfx1100/ie_kernels_f32.hsaco gfx1100-check-build

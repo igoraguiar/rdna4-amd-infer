@@ -26,6 +26,7 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf
 ```bash
 make -C engine -j2 gfx1100        # build-gfx1100/ie-run, ie-serve, ie_kernels.hsaco
 make -C engine gfx1100-q8         # optional: build-gfx1100/ie_kernels_q8.hsaco (Q8_0 KV cache)
+make -C engine gfx1100-q4         # optional: build-gfx1100/ie_kernels_q4.hsaco (4-bit KV cache, use with IE_KV_ROT=1)
 ```
 
 `ROCM_PATH` is detected automatically. The build uses `/opt/rocm/core` when it contains `bin/amdclang`
@@ -100,7 +101,8 @@ cd engine
 | `IE_MTP_TREE`, `IE_MTP_TREE_W` | tree on, W 15 | The MTP drafts form a tree (up to W nodes) verified in one run. Measured 2026-11-27 at `--draft 5`: tree 103.3 tok/s vs chain (`IE_MTP_TREE=0`) 99.4 (3.9-4.6 vs 3.8-4.0 tokens per step on code); W 7 / 9 / 11 / 15 give 103.1 / 103.4 / 103.4 / 103.3 (the trees rarely use more than ~7 nodes). A step is ~37 ms: drafts 4.0 ms, verify 33.2 ms (`IE_SPEC_TIME=1`). | Keep the defaults. |
 | `--draft-pmin P` | launcher 0.45 (engine 0.6) | Stops drafting when the MTP probability drops below P. Measured at `--draft 5`: 0.3 102.1, 0.4 103.6, 0.45 104.6, 0.5 103.8, 0.6 101.8, 0.75 100.9 tok/s. | Only used with `--draft`. |
 | `--ctx N` | launcher 8192 | Up to 65,536 (the model's limit). The KV cache is mapped as the context grows, so a large `--ctx` costs nothing until it is used. | Long contexts slow decode: 40.1 tok/s near 0, 32.9 at 32K, 28.2 at 60K. A full 64K fp16 KV cache needs ~4.3 GB, about all the VRAM left after loading. |
-| `--hsaco build-gfx1100/ie_kernels_q8.hsaco` | fp16 KV | Q8_0 KV cache: 1,088 instead of 2,048 bytes per position and layer (−47%, ~2 GB saved at 64K). Quality matches fp16 KV within noise (KLD mean 2.1e-4 vs the fp16 reference). | ~3% slower decode at 32K (31.9 vs 32.9 tok/s). Build it with `make -C engine gfx1100-q8`. Experimental. Only useful if you need the VRAM for something else, because 64K already fits in fp16. |
+| `--hsaco build-gfx1100/ie_kernels_q8.hsaco` | fp16 KV | Q8_0 KV cache: 1,088 instead of 2,048 bytes per position and layer (−47%, ~2 GB saved at 64K). KLD vs fp16 KV: mean 1.7e-4, max 1.5e-3, same top token 98.6% (2,048 random-token positions, 2026-11-27). | Decode at 32K: 30.3 vs 26.8 ms/token for fp16 (−12%, since `AL_NAT` the native gfx11 WMMA attention is fp16-only); prefill 1,232 vs 1,294 tok/s. Build it with `make -C engine gfx1100-q8`, and **rebuild it whenever you rebuild `gfx1100`**: a stale module crashes with a GPU memory access fault (the Nov 26 build did on Nov 27). Experimental. |
+| `--hsaco build-gfx1100/ie_kernels_q4.hsaco` (+ `IE_KV_ROT=1`) | fp16 KV | 4-bit KV cache: 640 bytes per position and layer (−69%), so ~3.2x the context of fp16 in the same VRAM. `IE_KV_ROT=1` (Walsh-Hadamard per head, no speed cost) lowers the error: KLD mean 7.3e-4, max 1.2e-2, same top token 96.5% (without rotation: 1.0e-3, 4.5e-2, 96.2%). | Decode at 32K: 31.0 ms/token (−14% vs fp16). **Prefill at 32K is 40% slower (777 vs 1,294 tok/s)**: the native prompt attention `ie_attn_pl` reads only fp16 or q8, so this module falls back to `ie_attn_fa2`. Error is ~4x the q8 module's. Build it with `make -C engine gfx1100-q4` (rebuild with `gfx1100`). Experimental, measured 2026-11-27. |
 | `--no-cache` | prompt cache on | Every request computes its prompt from scratch (reproducible timing). | Loses the prefix cache: a repeated 5,632-token prompt takes 49 ms instead of ~5 s. |
 | `IE_CHUNK=N` (env) | — | Same as `--chunk` when the flag is not given. | — |
 | `IE_GEMM_KX=0` (env) | on | Debug: runs prompt GEMMs with the decode arithmetic (`ie_gexp_t`). | Very slow: 95 tok/s prefill. |
@@ -235,5 +237,5 @@ are too small), so check A2 against `IE_GEMM_A2=0` on the real model with the KL
 - **Numbers far from the tables:** check that the GPU is idle (`amd-smi` or `rocm-smi --showuse`) and that
   the launcher environment (4.1) is set. Without `IE_Q5K_NATIVE=1`, the log shows `weights 21580 MB`
   instead of `16989 MB`.
-- **Out of VRAM at long context:** use the Q8_0 KV module, a smaller `--chunk`, or close other GPU users.
+- **Out of VRAM at long context:** the KV cache is mapped as it grows, so a `--ctx` that does not fit only fails when the conversation gets there (`HIP error 2 (out of memory) in H.MemCreate(h, b->kv_chunk, ...)`). fp16 KV costs ~65.5 KB per position on Qwen3.8/Kvark-27B (16 attention layers x 4,096 bytes), q8 ~34.8 KB, 4-bit ~20.5 KB; compare with the `VRAM free after loading` line. Use the Q8_0 or 4-bit KV module, a smaller `--chunk`, a smaller GGUF, or close other GPU users.
   The desktop compositor takes some VRAM too.
