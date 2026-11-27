@@ -6578,21 +6578,15 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
               saluki_mp_min = e && *e ? atoi(e) : 2048;
               if (saluki_mp_min < 0) saluki_mp_min = 0;
             }
-            const int use_mp = b->kvq8 && b->has_long_mp && hd == 256u && npg >= 2u && npg <= 3u && atl_mp_on();
-            const int use_saluki_mp_r11 = use_mp && b->k[K_SALUKI_ATTN_LONG_MP_R11] && !mk.rec && !wbeg && use_atp &&
-                                          Tl == 8u && nhv == 24u && nkvv == 4u && p0 >= (u32)saluki_mp_min;
-            const int use_saluki_mp_r10 = use_mp && b->k[K_SALUKI_ATTN_LONG_MP_R10] && !mk.rec && !trp && !wbeg &&
-                                          Tl == 8u && nhv == 24u && nkvv == 4u && p0 >= (u32)saluki_mp_min;
-            const int use_saluki_mp_p1 = use_mp && b->k[K_SALUKI_ATTN_LONG_MP_PIPE1] && !mk.rec && !trp && !wbeg &&
-                                         Tl == 8u && nhv == 24u && nkvv == 4u && p0 >= (u32)saluki_mp_min;
-            const int use_saluki_mp = use_mp && b->k[K_SALUKI_ATTN_LONG_MP] && !mk.rec && !trp && !wbeg &&
-                                      Tl == 8u && nhv == 24u && nkvv == 4u && p0 >= (u32)saluki_mp_min;
-            const int use_saluki_mp_tr_r10 = use_mp && b->k[K_SALUKI_ATTN_LONG_MP_TR_R10] && !mk.rec && trp && !wbeg &&
-                                             Tl == 8u && nhv == 24u && nkvv == 4u && p0 >= (u32)saluki_mp_min;
-            const int use_saluki_mp_tr_ns = use_mp && b->k[K_SALUKI_ATTN_LONG_MP_TR_NOSPILL] && !mk.rec && trp && !wbeg &&
-                                            Tl == 8u && nhv == 24u && nkvv == 4u && p0 >= (u32)saluki_mp_min;
-            const int use_saluki_mp_tr = use_mp && b->k[K_SALUKI_ATTN_LONG_MP_TR] && !mk.rec && trp && !wbeg &&
-                                         Tl == 8u && nhv == 24u && nkvv == 4u && p0 >= (u32)saluki_mp_min;
+            const int use_mp = (b->kvq8 || (b->kvq4 && !trp)) && b->has_long_mp && hd == 256u && npg >= 2u && npg <= 3u && atl_mp_on();
+            const int use_saluki_mp_base = use_mp && b->kvq8 && !mk.rec && !wbeg && Tl == 8u && nhv == 24u && nkvv == 4u && p0 >= (u32)saluki_mp_min;
+            const int use_saluki_mp_r11 = use_saluki_mp_base && b->k[K_SALUKI_ATTN_LONG_MP_R11] && use_atp;
+            const int use_saluki_mp_r10 = use_saluki_mp_base && b->k[K_SALUKI_ATTN_LONG_MP_R10] && !trp;
+            const int use_saluki_mp_p1 = use_saluki_mp_base && b->k[K_SALUKI_ATTN_LONG_MP_PIPE1] && !trp;
+            const int use_saluki_mp = use_saluki_mp_base && b->k[K_SALUKI_ATTN_LONG_MP] && !trp;
+            const int use_saluki_mp_tr_r10 = use_saluki_mp_base && b->k[K_SALUKI_ATTN_LONG_MP_TR_R10] && trp;
+            const int use_saluki_mp_tr_ns = use_saluki_mp_base && b->k[K_SALUKI_ATTN_LONG_MP_TR_NOSPILL] && trp;
+            const int use_saluki_mp_tr = use_saluki_mp_base && b->k[K_SALUKI_ATTN_LONG_MP_TR] && trp;
             const u32 nwg = use_mp ? nkv * smx : nkv * smx * npg;
             const u32 mp_nwg = (use_saluki_mp_r11 || use_saluki_mp_r10 || use_saluki_mp_tr_r10) && nwg >= 253u && nwg <= 256u ? 257u : nwg;
             { /* IE_DBG_ATL=N: print the first N launches' arguments (debug) */

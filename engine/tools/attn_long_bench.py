@@ -297,7 +297,7 @@ def main():
     ap.add_argument("--g", type=int, default=8, help="splits per merge group (AL_G of the kernel build)")
     ap.add_argument("--pgloop", action="store_true", help="ie_attn_long: every pair group in one workgroup per split")
     ap.add_argument("--early", action="store_true", help="time ie_attn_long_e (the V loads first) instead of ie_attn_long")
-    ap.add_argument("--mp", action="store_true", help="use ie_attn_long_mp for Q8 chunks with 2 or 3 pair groups")
+    ap.add_argument("--mp", action="store_true", help="use ie_attn_long_mp for quantized chunks with 2 or 3 pair groups")
     ap.add_argument("--engkv", type=int, default=0, help="time with K/V arrays mapped as the engine's growing cache "
                     "for a context of this many positions (4096-position steps over all arrays)")
     ap.add_argument("--chunk", type=int, default=4, help="--engkv: MiB per physical chunk (IE_KV_CHUNK_MB)")
@@ -305,8 +305,8 @@ def main():
     ap.add_argument("--hostpin", type=float, default=0.0, help="GB of pinned host memory (hipHostMalloc, 256 MB pieces) first")
     ap.add_argument("--hog", type=float, default=0.0, help="GB of other device memory allocated (256 MB pieces, set) before the KV")
     a = ap.parse_args()
-    if a.mp and (not a.q8 or a.q4 or a.q5 or a.early or a.pgloop or "long" not in a.kernels.split(",")):
-        ap.error("--mp requires --q8 and the default long-kernel launch geometry")
+    if a.mp and ((not a.q8 and not a.q4 and not a.q5) or a.early or a.pgloop or "long" not in a.kernels.split(",")):
+        ap.error("--mp requires --q8, --q4, or --q5 and the default long-kernel launch geometry")
     if a.check_tree and (not a.q8 or a.q4 or a.q5 or a.pgloop or "long" not in a.kernels.split(",")):
         ap.error("--check-tree requires --q8 and the long kernel")
     global KSCALE
@@ -326,10 +326,13 @@ def main():
     hog = [Buf(256 << 20, fill=0) for _ in range(int(a.hog * 1e9) // (256 << 20))]  # noqa: F841 (kept alive)
     if hog:
         print("hog: %.2f GB allocated before the KV" % (len(hog) * (256 << 20) / 1e9))
-    for nm in ("ie_attn_long", "ie_attn_kv"):
-        nb = C.c_int()
-        if H.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(C.byref(nb), mod.get(nm), 256, C.c_size_t(0)) == 0:
-            print("occupancy %s: %d workgroups per multiprocessor (WGP)" % (nm, nb.value))
+    for nm in ("ie_attn_long", "ie_attn_long_mp", "ie_attn_kv"):
+        f = C.c_void_p()
+        if H.hipModuleGetFunction(C.byref(f), mod.mod, nm.encode()) == 0:
+            mod.fn[nm] = f
+            nb = C.c_int()
+            if H.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(C.byref(nb), f, 256, C.c_size_t(0)) == 0:
+                print("occupancy %s: %d workgroups per multiprocessor (WGP)" % (nm, nb.value))
     for pos in [int(x) for x in a.pos.split(",")]:
         for T in [int(x) for x in a.T.split(",")]:
             run_case(a, mod, pos, T)
