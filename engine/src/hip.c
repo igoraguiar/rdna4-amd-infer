@@ -1129,6 +1129,7 @@ static inline size_t kv_layer_rowb(const gpu_backend *b, uint32_t kvi) {
 }
 static void kv_ensure(gpu_backend *b, u32 need);
 static void ds_kv_ensure(gpu_backend *b, u32 need);
+static void kv_fit_report(const gpu_backend *b, size_t fr, size_t tot);
 
 /* Diagnostic MoE expert routing & LRU cache simulator (IE_ROUTE_STATS=1, off by default). */
 enum { RS_NCAP = 5, RS_MAXL = 64, RS_MAXE = 256 };
@@ -3848,8 +3849,10 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
   }
   {
     size_t fr = 0, tot = 0; /* what is left for the run: a context that fills the card makes the driver move buffers to system memory */
-    if (H.MemGetInfo(&fr, &tot) == 0)
+    if (H.MemGetInfo(&fr, &tot) == 0) {
       fprintf(stderr, "gpu: VRAM free after loading: %.0f MB of %.0f MB; %u device allocations\n", fr / 1e6, tot / 1e6, n_dalloc);
+      kv_fit_report(b, fr, tot);
+    }
   }
   route_stats_init(b);
   return &b->base;
@@ -4753,6 +4756,78 @@ static inline char *kv_ptr(const gpu_backend *b, int v, uint32_t kvi, size_t row
 }
 /* IE_KV_GROW: back positions 0 .. need - 1 (and KV_SLACK rows more) of every attention layer with physical memory: whole
  * chunks, a step of kv_step positions at a time. Nothing is copied, the arrays keep their addresses. */
+/* At the end of loading: does the KV cache at the full --ctx fit in the VRAM that is free now? The cache is mapped as
+ * the context grows (kv_ensure), so a --ctx that does not fit was accepted and failed only when generation reached the
+ * limit ("HIP error 2 (out of memory) in H.MemCreate"). This prints what the full context needs, what is free, about
+ * where it runs out, and the context that each KV format would fit. Margin: IE_KV_FIT_MARGIN_MB (default 64) of VRAM
+ * kept for the runtime. Checked 2026-11-27 (Qwen3.8-27B, fp16 KV, --ctx 131072, 4.25 GB free): prompts of 62,000 and
+ * 65,000 tokens ran, 66,000 and 69,000 ran out (the step to 69,632), so the limit was 65,536; with a 256 MB margin the
+ * estimate said 61,440 (one step short), with 64 MB 65,536. */
+/* the most positions, up to lim, that avail bytes of KV cache hold with rows of r bytes in narr arrays: kv_ensure maps
+ * whole steps of kv_step positions (and whole chunks), so a multiple of the step (or lim); the next step would fail */
+static size_t kvf_pos(const gpu_backend *b, size_t narr, size_t avail, size_t r, size_t slack, size_t pad, size_t lim) {
+  const size_t step = b->kv_step ? b->kv_step : 4096u;
+  size_t p = 0;
+  for (;;) {
+    const size_t q = p + step < lim ? p + step : lim;
+    if (q == p || narr * ((((q + slack) * r) + pad + b->kv_chunk - 1) / b->kv_chunk * b->kv_chunk) > avail) break;
+    p = q;
+  }
+  return p;
+}
+static void kv_fit_report(const gpu_backend *b, size_t fr, size_t tot) {
+  const graph *g = b->g;
+  const model *m = b->m;
+  if (b->kv_grow != 1 || !b->kv_chunk) return;
+  size_t narr = 0; /* the K and V arrays of the layers whose cache holds every position */
+  for (u32 i = 0; i < (m->n_kvl ? m->n_kvl : 1u); i++) narr += g->kv_len[i] >= g->n_ctx ? 2u : 0u;
+  if (!narr) return;
+  const size_t slack = b->ink_glob_kv_mode ? 0u : (size_t)KV_SLACK, pad = b->ink_glob_kv_mode ? 0u : 4u;
+  const char *me = getenv("IE_KV_FIT_MARGIN_MB");
+  const size_t margin = (me && *me ? (size_t)atol(me) : 64u) << 20;
+  /* bytes one array maps for n positions with row size r (whole chunks) */
+#define KVF_ARR(n, r) ((((size_t)(n) + slack) * (r) + pad + b->kv_chunk - 1) / b->kv_chunk * b->kv_chunk)
+  const size_t need = narr * KVF_ARR(g->n_ctx, b->kv_glob_rowb), mapped = narr * b->kv_mapped;
+  const size_t avail = (fr > margin ? fr - margin : 0u) + mapped; /* for the KV cache: free now plus what it already has */
+#define KVF_POS(r, lim) kvf_pos(b, narr, avail, (r), slack, pad, (lim))
+  const size_t fit = KVF_POS(b->kv_glob_rowb, g->n_ctx), big = (size_t)1 << 24; /* big: the room past --ctx */
+  const double per_tok = (double)narr * b->kv_glob_rowb; /* bytes per token: K and V of every full layer */
+  const char *fmt = b->kvq5 ? "Q5_1" : b->kvq4 ? "4-bit" : b->kvq8 ? "q8_0" : b->kvb == 2u ? "fp16" : "f32";
+  if (need <= avail) {
+    fprintf(stderr, "gpu: KV cache at the full --ctx %u: %.2f GB (%s%s, %.1f KB per token), fits in the %.2f GB free (room for ~%zu positions)\n",
+            g->n_ctx, need / 1e9, fmt, b->kvrot ? " rotated" : "", per_tok / 1e3, fr / 1e9, KVF_POS(b->kv_glob_rowb, big));
+    return;
+  }
+  fprintf(stderr,
+          "\n"
+          "gpu: WARNING: --ctx %u does not fit in VRAM. Generation past %zu tokens will stop with\n"
+          "gpu:          \"HIP error 2 (out of memory) in H.MemCreate\" (the KV cache is mapped as the context grows).\n"
+          "gpu:   KV cache  %s%s, %zu arrays (K and V of %zu layers), %.1f KB per token\n"
+          "gpu:   needs     %.2f GB at %u positions (%.2f GB mapped now, %.2f GB more)\n"
+          "gpu:   free      %.2f GB of %.2f GB after loading, %.2f GB kept spare (IE_KV_FIT_MARGIN_MB)\n"
+          "gpu:   fits      %zu positions with this setup (KV mapped in steps of %u, IE_KV_GROW_STEP): --ctx %zu\n",
+          g->n_ctx, fit, fmt, b->kvrot ? " rotated" : "", narr, narr / 2u, per_tok / 1e3, need / 1e9, g->n_ctx, mapped / 1e9,
+          (need - mapped) / 1e9, fr / 1e9, tot / 1e9, margin / 1e9, fit, b->kv_step, fit);
+  if (!b->ink_glob_kv_mode && (m->arch == ARCH_QWEN35 || m->arch == ARCH_INKLING2 || m->qk_norm) && m->hd % 32u == 0u &&
+      m->hd <= 256u) { /* the other formats (the same full layers; the same free VRAM) */
+    const struct { const char *name, *how; size_t rowb; } alt[] = {
+        {"fp16", "the default module", (size_t)m->n_kv * m->hd * 2u},
+        {"q8_0", "IE_KV_Q8=1", (size_t)m->n_kv * (m->hd + m->hd / 16u)},
+        {"Q5_1", "IE_KV_Q5=1 IE_KV_ROT=1", (size_t)m->n_kv * (m->hd / 2u + m->hd / 4u)},
+        {"4-bit", "IE_KV_Q4=1 IE_KV_ROT=1", (size_t)m->n_kv * (m->hd / 2u + m->hd / 8u)},
+    };
+    for (size_t k = 0; k < sizeof alt / sizeof *alt; k++) {
+      if (alt[k].rowb == b->kv_glob_rowb) continue;
+      const size_t p = KVF_POS(alt[k].rowb, big);
+      fprintf(stderr, "gpu:   %-5s KV  ~%zu positions%s (%s, %.1f KB per token)\n", alt[k].name, p,
+              p >= g->n_ctx ? ": the full --ctx fits" : "", alt[k].how, (double)narr * alt[k].rowb / 1e3);
+    }
+  }
+  fprintf(stderr, "gpu:   or free VRAM: a smaller --chunk, --draft 0, a smaller GGUF, or close other GPU users\n\n");
+#undef KVF_ARR
+#undef KVF_POS
+}
+
 static void kv_ensure(gpu_backend *b, u32 need) {
   const graph *g = b->g;
   if (b->kv_grow != 1 || need <= b->kv_cap) return;
