@@ -161,7 +161,7 @@ sh engine/serve-gfx1100.sh /path/to/Qwen3.8-27B-UD-Q4_K_XL.gguf
 
 With no model argument, the launcher uses the cached Unsloth revision `4af51b3542f775b0a8e4b310bfb3f17e01c306c9` of this GGUF. `MODEL_GGUF` can override that default; standard Hugging Face cache-location variables are honored.
 
-The API listens at `http://127.0.0.1:8090/v1`. The starting profile is **8K context, 1024-token prefill chunks, FP16 KV, and plain decoding**. See [RUNNING_GFX1100.md](RUNNING_GFX1100.md) for every option, profiles (fp16 prefill GEMM `IE_GEMM_A2=1`, MTP drafts, Q8 KV, 64K context) and current benchmarks. Pass normal server options after the model path, for example `--ctx 16384 --port 8091`. The launcher keeps Q5_K native and embeddings in VRAM; the file's single Q3_K tensor expands losslessly to the internal Q6_K layout. The cached GGUF is never modified. `IE_API_KEY` is supported.
+The API listens at `http://127.0.0.1:8090/v1`. The starting profile is **8K context, 1024-token prefill chunks, FP16 KV, and plain decoding**. See [RUNNING_GFX1100.md](RUNNING_GFX1100.md) for every option, profiles (int8 prefill GEMMs `IE_GEMM_A2=0`, MTP drafts, Q8 KV, 64K context) and current benchmarks. Pass normal server options after the model path, for example `--ctx 16384 --port 8091`. The launcher keeps Q5_K native and embeddings in VRAM; the file's single Q3_K tensor expands losslessly to the internal Q6_K layout. The cached GGUF is never modified. `IE_API_KEY` is supported.
 
 Validation (Python with NumPy, GPU access required):
 
@@ -178,11 +178,11 @@ Local RX 7900 XTX measurements for this exact GGUF (2026-11-27; greedy, thinking
 |---|---:|
 | Plain decode (launcher default) | 40.2 tok/s |
 | Decode with `--draft 5` (MTP head) | 101.8 tok/s (code 120-129, prose 78-81) |
-| Prefill, launcher default (int8 prompt GEMMs, 1024-token chunks) | 1,137 tok/s |
-| Prefill, `IE_GEMM_A2=1` (fp16 prompt GEMMs) | 1,387 tok/s |
+| Prefill, launcher default (fp16 prompt GEMMs, 1024-token chunks) | 1,387 tok/s |
+| Prefill, `IE_GEMM_A2=0` (int8 prompt GEMMs) | 1,137 tok/s |
 | Repeated prompt, 5,631 tokens cached | 51 ms prefill |
 
-The prefill speed comes from native gfx11 WMMA accumulator layouts in the int8 prompt kernels, Q5_K batching and 1024-token chunks. `IE_GEMM_A2=1` adds fp16 prompt GEMMs (weights dequantized to fp16 in LDS), which are not bit-identical to the int8 path (KLD mean 2.0e-4). Speculative decoding is off by default: with `--draft 5`, greedy output differs from plain decoding on 5 of 12 test prompts (plain decoding at chunk 512 vs chunk 1 already differs on 4 of 12), so its fidelity is not settled. Try `sh engine/serve-gfx1100.sh --draft 5`.
+The prefill speed comes from native gfx11 WMMA accumulator layouts in the int8 prompt kernels, Q5_K batching and 1024-token chunks. By default the prompt GEMMs run in fp16 (weights dequantized to fp16 in LDS, `IE_GEMM_A2=0` for the int8 kernels), which is not bit-identical to the int8 path (KLD mean 2.0e-4). Speculative decoding is off by default: with `--draft 5`, greedy output differs from plain decoding on 5 of 12 test prompts (plain decoding at chunk 512 vs chunk 1 already differs on 4 of 12), so its fidelity is not settled. Try `sh engine/serve-gfx1100.sh --draft 5`.
 
 Arithmetic, exact-text generation, short prompts, and retrieval from the longer prompt passed. These are smoke tests and initial performance measurements, not a model-quality evaluation or a peak-performance claim.
 

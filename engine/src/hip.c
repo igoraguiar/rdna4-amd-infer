@@ -938,11 +938,11 @@ static int gx_wmma(const gpu_backend *b, u32 T, u32 nb, u32 kind) {
   return on && (on == 1 || (u32)on == kind) && (int)T >= gmin && nb % 4u == 0u &&
          (kind == (u32)MAT_Q4 || kind == (u32)MAT_Q4K || kind == (u32)MAT_Q5K || kind == (u32)MAT_IQ4XS || kind == (u32)MAT_IQ4NL);
 }
-/* IE_GEMM_A2=1 (gfx1100): the Q5_K / IQ4_XS chunks of ie_gemm_kx run as ie_gemm_a5 (the weights dequantized to
+/* A2 (gfx1100, default on; IE_GEMM_A2=0: the int8 kernels): the prompt GEMMs of Q5_K, IQ4_XS, Q4_K, Q6_K and Q8_0 run as ie_gemm_a5 (the weights dequantized to
  * fp16 in LDS, fp16 activations from ie_q8_f16n, fp16 WMMA with f32 sums: ~1.3x the int8 kernel, not bitwise equal). */
 static int a2_on(void) {
   static int on = -1;
-  if (on < 0) on = getenv("IE_GEMM_A2") && getenv("IE_GEMM_A2")[0] == '1';
+  if (on < 0) on = !(getenv("IE_GEMM_A2") && getenv("IE_GEMM_A2")[0] == '0');
   return on;
 }
 #define IE_MS_MAXP 8192u /* the pairs (token, choice) of a chunk: kernels/ie_kernels.c MS_MAXP */

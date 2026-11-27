@@ -94,7 +94,7 @@ cd engine
 
 | Option | Default | Pros | Cons |
 |---|---|---|---|
-| `IE_GEMM_A2=1` (env) | off | **+22-23% prefill.** The prompt GEMMs of every weight kind in this model (Q5_K, IQ4_XS, Q4_K, Q6_K, Q8_0) run as the fp16 kernel `ie_gemm_a5` instead of the int8 kernels. Decode is unchanged. `IE_GEMM_A2_Q4K=0`, `IE_GEMM_A2_Q6K=0` or `IE_GEMM_A2_Q8=0` keeps the int8 kernel for that one kind. | Not bit-identical to the int8 path. Weights and activations are rounded to fp16. Measured KLD vs the int8 path: mean 2.0e-4, max 2.6e-3, which is the same drift as the decode-arithmetic fallback (`IE_GEMM_KX=0`, mean 2.0e-4) or as changing the chunk size. New, so off by default. |
+| `IE_GEMM_A2=0` (env) | A2 on | **A2 (default since 2026-11-27): +22-23% prefill.** The prompt GEMMs of every weight kind in this model (Q5_K, IQ4_XS, Q4_K, Q6_K, Q8_0) run as the fp16 kernel `ie_gemm_a5` instead of the int8 kernels. Decode is unchanged. `IE_GEMM_A2=0` switches back to the int8 kernels; `IE_GEMM_A2_Q4K=0`, `IE_GEMM_A2_Q6K=0` or `IE_GEMM_A2_Q8=0` keeps the int8 kernel for that one kind. | Not bit-identical to the int8 path. Weights and activations are rounded to fp16. Measured KLD vs the int8 path: mean 2.0e-4, max 2.6e-3, which is the same drift as the decode-arithmetic fallback (`IE_GEMM_KX=0`, mean 2.0e-4) or as changing the chunk size. |
 | `--chunk N` (1-1024) | launcher 1024 (engine 512) | Larger chunks mean fewer weight passes per prompt: 1024 is 6% faster than 512. | Uses a bigger activation arena: ~180 MB more VRAM at 1024 than 512. Different chunk sizes give slightly different logits (not bit-identical). |
 | `--draft D` (1-8) | launcher 0 (engine 3 when the file has an MTP head; this one does) | **2-2.5x decode** with the model's own MTP head: `--draft 5` averages 102 tok/s (120-129 on code), `--draft 3` 87 tok/s (measured before the verify kernel work, so likely a little higher now). `--draft 6` and `7` are no faster (101.7, 100.2). No extra model file, ~190 MB VRAM. | Gains depend on the text: prose and translation get ~78-81 tok/s, code 120-129. Greedy output is not guaranteed to match plain decoding: an earlier test found differences on 5 of 12 prompts (plain decoding at chunk 512 vs chunk 1 already differed on 4 of 12), so fidelity is not settled. Outside the validated profile. |
 | `--draft-pmin P` | 0.6 | Stops drafting when the MTP probability drops below P. Higher values give fewer wasted drafts on hard text. | Not tuned on gfx1100. |
@@ -133,17 +133,17 @@ between two configurations looks like this:
 ```bash
 IE_GEMM_A2=0 ./build-gfx1100/ie-run $M --backend gpu --hsaco build-gfx1100/ie_kernels.hsaco \
   --tokens-file prompt.txt --draft 0 --chunk 1024 --ppl --kld-save ref.kld
-IE_GEMM_A2=1 ./build-gfx1100/ie-run $M ... --ppl --kld ref.kld     # prints "kld: ... mean ..., max ..."
+./build-gfx1100/ie-run $M ... --ppl --kld ref.kld                    # prints "kld: ... mean ..., max ..."
 ```
 
 ## 5. Recommended profiles
 
 | Goal | Command |
 |---|---|
-| Validated default (exact int8 prompt path, plain decode) | `sh engine/serve-gfx1100.sh` |
-| Fastest prompt processing (RAG, long documents, agents) | `IE_GEMM_A2=1 sh engine/serve-gfx1100.sh` |
-| Fastest interactive generation, especially code | `IE_GEMM_A2=1 sh engine/serve-gfx1100.sh --draft 5` |
-| Long context | `IE_GEMM_A2=1 sh engine/serve-gfx1100.sh --ctx 65536` |
+| Default (fp16 prompt GEMMs, plain decode) | `sh engine/serve-gfx1100.sh` |
+| Exact int8 prompt path (the earlier validated profile) | `IE_GEMM_A2=0 sh engine/serve-gfx1100.sh` |
+| Fastest interactive generation, especially code | `sh engine/serve-gfx1100.sh --draft 5` |
+| Long context | `sh engine/serve-gfx1100.sh --ctx 65536` |
 | Long context with VRAM to spare | `... --ctx 65536 --hsaco $PWD/engine/build-gfx1100/ie_kernels_q8.hsaco` |
 
 ## 6. Benchmark results
@@ -157,12 +157,12 @@ prompt is a 5,632-token "summarize this document" request. `ie-run` rows use syn
 
 | Configuration | Decode tok/s (mean of 6) | Tokens per step | Cold prefill, 5,632 tokens | Cached repeat | VRAM free after load |
 |---|---:|---:|---:|---:|---:|
-| Launcher default (chunk 1024, no drafts) | 40.2 | 1 | 1,137 tok/s (4.95 s) | 51 ms | 4.3 GB |
-| `IE_GEMM_A2=1` | 40.2 | 1 | **1,387 tok/s (4.06 s)** | 51 ms | 4.3 GB |
+| Launcher default (chunk 1024, no drafts, A2) | 40.2 | 1 | **1,387 tok/s (4.06 s)** | 51 ms | 4.3 GB |
+| `IE_GEMM_A2=0` (int8 prompt GEMMs) | 40.2 | 1 | 1,137 tok/s (4.95 s) | 51 ms | 4.3 GB |
 | `--chunk 512` | 40.1 | 1 | 1,077 tok/s (5.22 s) | 50 ms | 4.5 GB |
 | `--draft 3` | 87.2 (74-101) | 2.5-3.5 | 1,133 tok/s | 51 ms | 4.1 GB |
-| `--draft 5` | **101.8** (78-129) | 2.7-4.7 | 1,134 tok/s | 50 ms | 4.1 GB |
-| `--draft 5` + `IE_GEMM_A2=1` | 99.2 (78-121) | 2.6-4.5 | 1,386 tok/s | 51 ms | 4.1 GB |
+| `--draft 5` (A2) | 99.2 (78-121) | 2.6-4.5 | 1,386 tok/s | 51 ms | 4.1 GB |
+| `--draft 5` + `IE_GEMM_A2=0` | **101.8** (78-129) | 2.7-4.7 | 1,134 tok/s | 50 ms | 4.1 GB |
 | Q8_0 KV module | 40.0 | 1 | 1,132 tok/s | 51 ms | 4.5 GB |
 | `--ctx 32768` / `--ctx 65536` | 40.1 / 40.1 | 1 | 1,134 / 1,134 tok/s | 49-50 ms | 4.3 GB |
 
@@ -176,18 +176,18 @@ with the same tokens per step. The `--chunk 512`, `--draft 3`, Q8_0 KV and `--ct
 
 | | Prefill | Q5_K/IQ4_XS GEMM time |
 |---|---:|---:|
-| int8 `ie_gemm_kx` (default) | 1,186 tok/s | 1,212 ms |
-| `IE_GEMM_A2=1`, Q5_K/IQ4_XS only (`IE_GEMM_A2_Q4K=0 IE_GEMM_A2_Q6K=0 IE_GEMM_A2_Q8=0`) | 1,387 tok/s (+17%) | 947 ms |
-| `IE_GEMM_A2=1` (all kinds) | **1,457 tok/s (+23%)** | — |
+| int8 `ie_gemm_kx` (`IE_GEMM_A2=0`) | 1,186 tok/s | 1,212 ms |
+| A2, Q5_K/IQ4_XS only (`IE_GEMM_A2_Q4K=0 IE_GEMM_A2_Q6K=0 IE_GEMM_A2_Q8=0`) | 1,387 tok/s (+17%) | 947 ms |
+| A2, all kinds (default) | **1,457 tok/s (+23%)** | — |
 | `IE_Q5K_NATIVE=0` (Q5_K as Q8_0), int8 | 1,256 tok/s | — (decode 33.5 vs 39.5 tok/s, 128 MB VRAM free) |
-| `IE_Q5K_NATIVE=0` + `IE_GEMM_A2=1` (A2 then covers only IQ4_XS) | 1,320 tok/s | — |
+| `IE_Q5K_NATIVE=0` + A2 (A2 then covers only IQ4_XS) | 1,320 tok/s | — |
 
 Where the A2 prefill goes (kernel trace, 1,386 ms): `ie_gemm_a5` 1,191 ms (all GEMMs, about 42 T MAC/s,
 70% of the ~60 T MAC/s WMMA peak), Gated DeltaNet ~95 (`ie_gdn_seq_wmma_gnorm` 44, `ie_gdn_wy_wmma` 22,
 `ie_gdn_prep_ring` 17, `ie_gnorm` 7), attention 28, SwiGLU 27, RMSNorm 15. The fp16 activation conversion
 (`ie_q8_f16n`) adds 8.4 ms in total.
 
-### Long context (`ie-run`, synthetic tokens, `IE_GEMM_A2=1`)
+### Long context (`ie-run`, synthetic tokens, A2)
 
 | Prompt | KV | Prefill | Decode after the prompt |
 |---|---|---:|---:|
@@ -196,12 +196,12 @@ Where the A2 prefill goes (kernel trace, 1,386 ms): `ie_gemm_a5` 1,191 ms (all G
 | 32,000 tokens | Q8_0 | 1,140 tok/s (28.1 s) | 31.9 tok/s |
 | 60,000 tokens (`--ctx 65536`) | fp16 | 989 tok/s (60.7 s) | 28.2 tok/s |
 
-### Quality checks (KLD over 2,048 positions vs the default int8 path)
+### Quality checks (KLD over 2,048 positions vs the int8 path, `IE_GEMM_A2=0`)
 
 | Configuration | Mean KLD | Max KLD |
 |---|---:|---:|
-| `IE_GEMM_A2=1` (all kinds) | 2.04e-4 | 2.6e-3 |
-| `IE_GEMM_A2=1`, Q5_K/IQ4_XS only | 2.07e-4 | 2.1e-3 |
+| A2, all kinds (default) | 2.04e-4 | 2.6e-3 |
+| A2, Q5_K/IQ4_XS only | 2.07e-4 | 2.1e-3 |
 | `IE_GEMM_KX=0` (decode arithmetic) | 2.04e-4 | 5.0e-3 |
 | int8, chunk 300 instead of 1024 | 1.63e-4 | 2.2e-3 |
 | Q8_0 KV module | 2.07e-4 | 4.3e-3 |
@@ -218,7 +218,7 @@ python3 engine/tools/check_gfx1100.py --benchmark --model /path/to/MODEL.gguf   
 ```
 
 Results and logs go to `engine/build-gfx1100/`. The tiny fixtures don't reach the A2 kernel (their shapes
-are too small), so check `IE_GEMM_A2=1` on the real model with the KLD commands in 4.4.
+are too small), so check A2 against `IE_GEMM_A2=0` on the real model with the KLD commands in 4.4.
 
 ## 8. Troubleshooting
 
