@@ -7,6 +7,7 @@
 # (1024 measured ~6% faster than 512 on the 2,049-token synthetic prompt: 1,166 vs
 #  1,099-1,108 tok/s; the arena grows ~120 MB, still ~4.3 GB free on a 25 GB card.)
 # Extra options are last and override the defaults. IE_API_KEY is honored.
+# Before starting, prints an overview on stderr: GGUF (name, size, path, symlink target), ROCm, IE_* env, full command.
 set -eu
 hub_cache=${HF_HUB_CACHE:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub}
 model_path=${MODEL_GGUF:-$hub_cache/models--unsloth--Qwen3.8-27B-GGUF/snapshots/4af51b3542f775b0a8e4b310bfb3f17e01c306c9/Qwen3.8-27B-UD-Q4_K_XL.gguf}
@@ -38,6 +39,20 @@ if [ ! -x "$engine_dir/build-gfx1100/ie-serve" ] || [ ! -f "$engine_dir/build-gf
   echo "build first: make -C $engine_dir gfx1100 ROCM_PATH=$ROCM_PATH" >&2
   exit 1
 fi
-exec "$engine_dir/build-gfx1100/ie-serve" "$model_path" \
+set -- "$engine_dir/build-gfx1100/ie-serve" "$model_path" \
   --backend gpu --hsaco "$engine_dir/build-gfx1100/ie_kernels.hsaco" \
   --host 127.0.0.1 --port 8090 --ctx 8192 --chunk 1024 --draft 5 --draft-pmin 0.45 "$@"
+# Overview of what is about to run (stderr, so stdout stays clean). IE_API_KEY is masked.
+shq() { case $1 in *[!A-Za-z0-9_./:=,+-]*|'') printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")" ;; *) printf %s "$1" ;; esac; }
+{
+  real_model=$(readlink -f -- "$model_path")
+  echo "== serve-gfx1100 =="
+  echo "model : $(basename -- "$model_path") ($(du -Lh -- "$model_path" | cut -f1))"
+  echo "        $model_path"
+  [ "$real_model" = "$model_path" ] || echo "        -> $real_model"
+  echo "rocm  : $ROCM_PATH"
+  echo "env   :$(env | grep '^IE_' | sort | sed 's/^IE_API_KEY=.*/IE_API_KEY=***/' | tr '\n' ' ' | sed 's/^/ /;s/ $//')"
+  printf 'cmd   :'; for a in "$@"; do printf ' '; shq "$a"; done; echo
+  echo "=================="
+} >&2
+exec "$@"
