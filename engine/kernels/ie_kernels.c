@@ -4160,6 +4160,21 @@ static inline u32 al_trow(const G u8 *tr, u32 j, u32 key, u32 pos) {
 #undef AL_NAT
 #define AL_NAT 0
 #endif
+/* AL_VZ (gfx1100, default 1): the V rows of keys a token does not see (P = 0) are 0 in its P V WMMAs. On gfx11 a
+ * WMMA's f32 result depends on B[k] even where A[k] = 0, when A[k ^ 1] (its K pair) is not 0 (measured 2026-11-27,
+ * tools/a2_proto/wmma_zero.py). A token's first masked key is a later token's real key in a chunk, but a clamped
+ * copy of its own last row alone: without AL_VZ a token of a chunk (MTP verify) differs from that token alone (plain
+ * decoding) by ~1 ulp, and speculative decoding diverges from plain decoding at near-ties. With it the boundary tile
+ * is computed once per token of the workgroup, with that token's masked V rows 0, and every token gets the bits of
+ * a lone token. */
+#if defined(__gfx1100__) && !defined(IE_KV_QUANT) && !defined(IE_MEGA)
+#ifndef AL_VZ
+#define AL_VZ 1
+#endif
+#else
+#undef AL_VZ
+#define AL_VZ 0
+#endif
 #if AL_NAT
 static inline __attribute__((always_inline)) ie11_h16 al_n16(h8 lo, h8 hi) {
   return (ie11_h16){lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3], lo[4], lo[5], lo[6], lo[7], hi[4], hi[5], hi[6], hi[7]};
@@ -4392,18 +4407,41 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
 #pragma unroll
     for (u32 kt = 0; kt < 8u; kt++)
       if (c0 + 16u * kt < kend && !(AL_DBG & 2)) {
+        const LDSP f16 *s0 = sc + rl * AL_SS, *s1 = sc + (16u + rl) * AL_SS;
+        const LDSP f16 *ph = pp + rl * AL_PS + 16u * kt, *plw = ph + 16u * AL_PS;
+        const ie11_h16 ah = al_n16(*(const LDSP h8 *)ph, *(const LDSP h8 *)(ph + 8u));
+        const ie11_h16 alw = al_n16(*(const LDSP h8 *)plw, *(const LDSP h8 *)(plw + 8u));
+        if (AL_VZ && c0 + 16u * kt + 15u > pos) { /* a tile with masked keys: per token, those V rows 0 (AL_VZ) */
+          const u32 jlo = 16u * pg / grp, jhi = (16u * pg + 15u) / grp < T - 1u ? (16u * pg + 15u) / grp : T - 1u;
+          const v8f a0in = acc[0], a1in = acc[1];
+          const u32 key = c0 + 16u * kt + rl;
+          for (u32 jj = jlo; jj <= jhi; jj++) {
+            const int vz = key > pos + jj;
+#pragma unroll
+            for (u32 e = 0; e < 8u; e++) {
+              sc[(16u * hl + e) * AL_SS + rl] = vz ? (f16)0.0f : vr[kt][0][e];
+              sc[(16u * hl + 8u + e) * AL_SS + rl] = vz ? (f16)0.0f : vr[kt][1][e];
+            }
+            __asm__ volatile(IE_WAIT_LDS ::: "memory");
+            const ie11_h16 b0 = al_n16(*(const LDSP h8 *)s0, *(const LDSP h8 *)(s0 + 8u));
+            const ie11_h16 b1 = al_n16(*(const LDSP h8 *)s1, *(const LDSP h8 *)(s1 + 8u));
+            const v8f t0 = al_wn(alw, b0, al_wn(ah, b0, a0in));
+            const v8f t1 = al_wn(alw, b1, al_wn(ah, b1, a1in));
+#pragma unroll
+            for (u32 v = 0; v < 8u; v++) /* native rows 2 v + hl (pair 16 pg + 2 v + hl) */
+              if ((16u * pg + 2u * v + hl) / grp == jj) acc[0][v] = t0[v], acc[1][v] = t1[v];
+            __asm__ volatile(IE_WAIT_LDS ::: "memory"); /* the reads before the next pass's writes */
+          }
+          continue;
+        }
 #pragma unroll
         for (u32 e = 0; e < 8u; e++) {
           sc[(16u * hl + e) * AL_SS + rl] = vr[kt][0][e];
           sc[(16u * hl + 8u + e) * AL_SS + rl] = vr[kt][1][e];
         }
         __asm__ volatile(IE_WAIT_LDS ::: "memory");
-        const LDSP f16 *s0 = sc + rl * AL_SS, *s1 = sc + (16u + rl) * AL_SS;
-        const LDSP f16 *ph = pp + rl * AL_PS + 16u * kt, *plw = ph + 16u * AL_PS;
         const ie11_h16 b0 = al_n16(*(const LDSP h8 *)s0, *(const LDSP h8 *)(s0 + 8u));
         const ie11_h16 b1 = al_n16(*(const LDSP h8 *)s1, *(const LDSP h8 *)(s1 + 8u));
-        const ie11_h16 ah = al_n16(*(const LDSP h8 *)ph, *(const LDSP h8 *)(ph + 8u));
-        const ie11_h16 alw = al_n16(*(const LDSP h8 *)plw, *(const LDSP h8 *)(plw + 8u));
         acc[0] = al_wn(ah, b0, acc[0]);
         acc[0] = al_wn(alw, b0, acc[0]);
         acc[1] = al_wn(ah, b1, acc[1]);
@@ -4429,7 +4467,8 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
             const unsigned long key = c0 + 16u * kt + rl < kend ? c0 + 16u * kt + rl : kend - 1u;
             const unsigned long row = al_trow(tr, jj, (u32)key, pos);
             const G h8 *vp = (const G h8 *)(vc + (row * n_kv + kh) * 256ul + 32ul * w + 16ul * hl);
-            const h8 v0 = vp[0], v1 = vp[1];
+            const int vz = AL_VZ && c0 + 16u * kt + rl > pos + (u32)tr[TR_DEP + jj]; /* a masked key: V 0 (AL_VZ) */
+            const h8 v0 = vz ? (h8)(0.0f) : vp[0], v1 = vz ? (h8)(0.0f) : vp[1];
 #pragma unroll
             for (u32 e = 0; e < 8u; e++) {
               sc[(16u * hl + e) * AL_SS + rl] = v0[e];
