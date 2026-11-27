@@ -54,7 +54,7 @@ Every response's `usage` includes `prompt_token/s`, `response_token/s`, `prompt_
 with drafts, `mtp_tokens_per_step`.
 
 Options after the model path go straight to `ie-serve` and override the launcher defaults. Without a
-model path, the options start at `$1` (for example `sh engine/serve-gfx1100.sh --draft 5`).
+model path, the options start at `$1` (for example `sh engine/serve-gfx1100.sh --draft 0`).
 
 ### Command line (`ie-run`)
 
@@ -77,7 +77,7 @@ cd engine
 ### 4.1 What the launcher sets
 
 `engine/serve-gfx1100.sh` runs `ie-serve --backend gpu --hsaco build-gfx1100/ie_kernels.hsaco
---host 127.0.0.1 --port 8090 --ctx 8192 --chunk 1024 --draft 0` with this environment:
+--host 127.0.0.1 --port 8090 --ctx 8192 --chunk 1024 --draft 5 --draft-pmin 0.45` with this environment:
 
 | Variable | Launcher value | Effect | Change it? |
 |---|---|---|---|
@@ -96,7 +96,7 @@ cd engine
 |---|---|---|---|
 | `IE_GEMM_A2=0` (env) | A2 on | **A2 (default since 2026-11-27): +22-23% prefill.** The prompt GEMMs of every weight kind in this model (Q5_K, IQ4_XS, Q4_K, Q6_K, Q8_0) run as the fp16 kernel `ie_gemm_a5` instead of the int8 kernels. Decode is unchanged. `IE_GEMM_A2=0` switches back to the int8 kernels; `IE_GEMM_A2_Q4K=0`, `IE_GEMM_A2_Q6K=0` or `IE_GEMM_A2_Q8=0` keeps the int8 kernel for that one kind. | Not bit-identical to the int8 path. Weights and activations are rounded to fp16. Measured KLD vs the int8 path: mean 2.0e-4, max 2.6e-3, which is the same drift as the decode-arithmetic fallback (`IE_GEMM_KX=0`, mean 2.0e-4) or as changing the chunk size. |
 | `--chunk N` (1-1024) | launcher 1024 (engine 512) | Larger chunks mean fewer weight passes per prompt: 1024 is 6% faster than 512. | Uses a bigger activation arena: ~180 MB more VRAM at 1024 than 512. Different chunk sizes give slightly different logits (not bit-identical). |
-| `--draft D` (1-8) | launcher 0 (engine 3 when the file has an MTP head; this one does) | **2.4x decode** with the model's own MTP head: `--draft 5` averages 103.3 tok/s with the launcher's `--draft-pmin 0.45` (121-124 on code), `--draft 3` 87 tok/s (measured before the verify kernel work, so likely a little higher now). `--draft 6` and `7` are no faster (101.7, 100.2). No extra model file, ~190 MB VRAM. | Gains depend on the text: prose and translation get ~78-81 tok/s, code 120-129. Greedy output matches plain decoding: 12 of 12 chat answers byte-identical (2026-11-27, after `AL_VZ`; 7 of 12 diverged at a near-tie before). Outside the validated profile. |
+| `--draft D` (0-8) | launcher 5 since 2026-11-27 (engine 3 when the file has an MTP head; this one does); 0 = plain decoding | **2.4x decode** with the model's own MTP head: `--draft 5` averages 103.3 tok/s with the launcher's `--draft-pmin 0.45` (121-124 on code), `--draft 3` 87 tok/s (measured before the verify kernel work, so likely a little higher now). `--draft 6` and `7` are no faster (101.7, 100.2). No extra model file, ~190 MB VRAM. | Gains depend on the text: prose and translation get ~78-81 tok/s, code 120-129. Greedy output matches plain decoding: 12 of 12 chat answers byte-identical (2026-11-27, after `AL_VZ`; 7 of 12 diverged at a near-tie before). Checked for greedy decoding only. |
 | `--draft-pmin P` | launcher 0.45 (engine 0.6) | Stops drafting when the MTP probability drops below P. Measured at `--draft 5`: 0.3 102.1, 0.4 103.6, 0.45 104.6, 0.5 103.8, 0.6 101.8, 0.75 100.9 tok/s. | Only used with `--draft`. |
 | `--ctx N` | launcher 8192 | Up to 65,536 (the model's limit). The KV cache is mapped as the context grows, so a large `--ctx` costs nothing until it is used. | Long contexts slow decode: 40.1 tok/s near 0, 32.9 at 32K, 28.2 at 60K. A full 64K fp16 KV cache needs ~4.3 GB, about all the VRAM left after loading. |
 | `--hsaco build-gfx1100/ie_kernels_q8.hsaco` | fp16 KV | Q8_0 KV cache: 1,088 instead of 2,048 bytes per position and layer (−47%, ~2 GB saved at 64K). Quality matches fp16 KV within noise (KLD mean 2.1e-4 vs the fp16 reference). | ~3% slower decode at 32K (31.9 vs 32.9 tok/s). Build it with `make -C engine gfx1100-q8`. Experimental. Only useful if you need the VRAM for something else, because 64K already fits in fp16. |
@@ -141,9 +141,9 @@ IE_GEMM_A2=0 ./build-gfx1100/ie-run $M --backend gpu --hsaco build-gfx1100/ie_ke
 
 | Goal | Command |
 |---|---|
-| Default (fp16 prompt GEMMs, plain decode) | `sh engine/serve-gfx1100.sh` |
-| Exact int8 prompt path (the earlier validated profile) | `IE_GEMM_A2=0 sh engine/serve-gfx1100.sh` |
-| Fastest interactive generation, especially code | `sh engine/serve-gfx1100.sh --draft 5` |
+| Default (fp16 prompt GEMMs, MTP drafts `--draft 5`) | `sh engine/serve-gfx1100.sh` |
+| Plain decoding (no MTP head, ~190 MB less VRAM) | `sh engine/serve-gfx1100.sh --draft 0` |
+| Exact int8 prompt path (the earlier validated profile) | `IE_GEMM_A2=0 sh engine/serve-gfx1100.sh --draft 0` |
 | Long context | `sh engine/serve-gfx1100.sh --ctx 65536` |
 | Long context with VRAM to spare | `... --ctx 65536 --hsaco $PWD/engine/build-gfx1100/ie_kernels_q8.hsaco` |
 
@@ -158,11 +158,11 @@ prompt is a 5,632-token "summarize this document" request. `ie-run` rows use syn
 
 | Configuration | Decode tok/s (mean of 6) | Tokens per step | Cold prefill, 5,632 tokens | Cached repeat | VRAM free after load |
 |---|---:|---:|---:|---:|---:|
-| Launcher default (chunk 1024, no drafts, A2) | **42.6** | 1 | **1,463 tok/s (3.85 s)** | 48 ms | 4.3 GB |
+| `--draft 0` (chunk 1024, no drafts, A2; the launcher default before 2026-11-27) | **42.7** | 1 | **1,467 tok/s (3.84 s)** | 48 ms | 4.3 GB |
 | `IE_GEMM_A2=0` (int8 prompt GEMMs) | 40.2 | 1 | 1,137 tok/s (4.95 s) | 51 ms | 4.3 GB |
 | `--chunk 512` | 40.1 | 1 | 1,077 tok/s (5.22 s) | 50 ms | 4.5 GB |
 | `--draft 3` | 87.2 (74-101) | 2.5-3.5 | 1,133 tok/s | 51 ms | 4.1 GB |
-| `--draft 5` (launcher `--draft-pmin 0.45`) | **103.3** (80-124) | 2.8-4.6 | 1,467 tok/s | 48 ms | 4.1 GB |
+| Launcher default: `--draft 5 --draft-pmin 0.45` | **103.3** (80-124) | 2.8-4.6 | 1,467 tok/s | 48 ms | 4.1 GB |
 | `--draft 5 --draft-pmin 0.6` (the engine default) | 101.8 (79-124) | 2.7-4.5 | 1,411 tok/s | 50 ms | 4.1 GB |
 | Q8_0 KV module | 40.0 | 1 | 1,132 tok/s | 51 ms | 4.5 GB |
 | `--ctx 32768` / `--ctx 65536` | 40.1 / 40.1 | 1 | 1,134 / 1,134 tok/s | 49-50 ms | 4.3 GB |
