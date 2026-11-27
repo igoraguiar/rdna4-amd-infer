@@ -96,8 +96,8 @@ cd engine
 |---|---|---|---|
 | `IE_GEMM_A2=0` (env) | A2 on | **A2 (default since 2026-11-27): +22-23% prefill.** The prompt GEMMs of every weight kind in this model (Q5_K, IQ4_XS, Q4_K, Q6_K, Q8_0) run as the fp16 kernel `ie_gemm_a5` instead of the int8 kernels. Decode is unchanged. `IE_GEMM_A2=0` switches back to the int8 kernels; `IE_GEMM_A2_Q4K=0`, `IE_GEMM_A2_Q6K=0` or `IE_GEMM_A2_Q8=0` keeps the int8 kernel for that one kind. | Not bit-identical to the int8 path. Weights and activations are rounded to fp16. Measured KLD vs the int8 path: mean 2.0e-4, max 2.6e-3, which is the same drift as the decode-arithmetic fallback (`IE_GEMM_KX=0`, mean 2.0e-4) or as changing the chunk size. |
 | `--chunk N` (1-1024) | launcher 1024 (engine 512) | Larger chunks mean fewer weight passes per prompt: 1024 is 6% faster than 512. | Uses a bigger activation arena: ~180 MB more VRAM at 1024 than 512. Different chunk sizes give slightly different logits (not bit-identical). |
-| `--draft D` (1-8) | launcher 0 (engine 3 when the file has an MTP head; this one does) | **2-2.5x decode** with the model's own MTP head: `--draft 5` averages 102 tok/s (120-129 on code), `--draft 3` 87 tok/s (measured before the verify kernel work, so likely a little higher now). `--draft 6` and `7` are no faster (101.7, 100.2). No extra model file, ~190 MB VRAM. | Gains depend on the text: prose and translation get ~78-81 tok/s, code 120-129. Greedy output is not guaranteed to match plain decoding: an earlier test found differences on 5 of 12 prompts (plain decoding at chunk 512 vs chunk 1 already differed on 4 of 12), so fidelity is not settled. Outside the validated profile. |
-| `--draft-pmin P` | 0.6 | Stops drafting when the MTP probability drops below P. Higher values give fewer wasted drafts on hard text. | Not tuned on gfx1100. |
+| `--draft D` (1-8) | launcher 0 (engine 3 when the file has an MTP head; this one does) | **2-2.5x decode** with the model's own MTP head: `--draft 5` averages 104.6 tok/s with the launcher's `--draft-pmin 0.45` (122-124 on code), `--draft 3` 87 tok/s (measured before the verify kernel work, so likely a little higher now). `--draft 6` and `7` are no faster (101.7, 100.2). No extra model file, ~190 MB VRAM. | Gains depend on the text: prose and translation get ~78-81 tok/s, code 120-129. Greedy output is not guaranteed to match plain decoding: on 2026-11-27, 7 of 12 chat answers diverged at a near-tie after 80-900 characters (both read as valid answers). The GEMVs, GDN kernels, GDN records and tree verify were ruled out; the source is still open. Outside the validated profile. |
+| `--draft-pmin P` | launcher 0.45 (engine 0.6) | Stops drafting when the MTP probability drops below P. Measured at `--draft 5`: 0.3 102.1, 0.4 103.6, 0.45 104.6, 0.5 103.8, 0.6 101.8, 0.75 100.9 tok/s. | Only used with `--draft`. |
 | `--ctx N` | launcher 8192 | Up to 65,536 (the model's limit). The KV cache is mapped as the context grows, so a large `--ctx` costs nothing until it is used. | Long contexts slow decode: 40.1 tok/s near 0, 32.9 at 32K, 28.2 at 60K. A full 64K fp16 KV cache needs ~4.3 GB, about all the VRAM left after loading. |
 | `--hsaco build-gfx1100/ie_kernels_q8.hsaco` | fp16 KV | Q8_0 KV cache: 1,088 instead of 2,048 bytes per position and layer (−47%, ~2 GB saved at 64K). Quality matches fp16 KV within noise (KLD mean 2.1e-4 vs the fp16 reference). | ~3% slower decode at 32K (31.9 vs 32.9 tok/s). Build it with `make -C engine gfx1100-q8`. Experimental. Only useful if you need the VRAM for something else, because 64K already fits in fp16. |
 | `--no-cache` | prompt cache on | Every request computes its prompt from scratch (reproducible timing). | Loses the prefix cache: a repeated 5,632-token prompt takes 49 ms instead of ~5 s. |
@@ -157,19 +157,19 @@ prompt is a 5,632-token "summarize this document" request. `ie-run` rows use syn
 
 | Configuration | Decode tok/s (mean of 6) | Tokens per step | Cold prefill, 5,632 tokens | Cached repeat | VRAM free after load |
 |---|---:|---:|---:|---:|---:|
-| Launcher default (chunk 1024, no drafts, A2) | 40.2 | 1 | **1,387 tok/s (4.06 s)** | 51 ms | 4.3 GB |
+| Launcher default (chunk 1024, no drafts, A2) | **41.8** | 1 | **1,412 tok/s (3.99 s)** | 49 ms | 4.3 GB |
 | `IE_GEMM_A2=0` (int8 prompt GEMMs) | 40.2 | 1 | 1,137 tok/s (4.95 s) | 51 ms | 4.3 GB |
 | `--chunk 512` | 40.1 | 1 | 1,077 tok/s (5.22 s) | 50 ms | 4.5 GB |
 | `--draft 3` | 87.2 (74-101) | 2.5-3.5 | 1,133 tok/s | 51 ms | 4.1 GB |
-| `--draft 5` (A2) | 99.2 (78-121) | 2.6-4.5 | 1,386 tok/s | 51 ms | 4.1 GB |
-| `--draft 5` + `IE_GEMM_A2=0` | **101.8** (78-129) | 2.7-4.7 | 1,134 tok/s | 50 ms | 4.1 GB |
+| `--draft 5` (launcher `--draft-pmin 0.45`) | **104.6** (84-124) | 2.9-4.7 | 1,410 tok/s | 50 ms | 4.1 GB |
+| `--draft 5 --draft-pmin 0.6` (the engine default) | 101.8 (79-124) | 2.7-4.5 | 1,411 tok/s | 50 ms | 4.1 GB |
 | Q8_0 KV module | 40.0 | 1 | 1,132 tok/s | 51 ms | 4.5 GB |
 | `--ctx 32768` / `--ctx 65536` | 40.1 / 40.1 | 1 | 1,134 / 1,134 tok/s | 49-50 ms | 4.3 GB |
 
 With drafts, speed follows how predictable the text is. Code answers reached 4.4-4.7 tokens per step
-(120-129 tok/s), prose and translation 2.6-2.9 (78-81 tok/s). The rows above were measured on
-2026-11-27, after the verify GEMV change (commit `7c1d70b`). Before it, `--draft 5` gave 97.5 tok/s
-with the same tokens per step. The `--chunk 512`, `--draft 3`, Q8_0 KV and `--ctx` rows are from 2026-11-26. The small differences between the two
+(120-129 tok/s), prose and translation 2.6-2.9 (78-81 tok/s). The first, `--draft 5` and `IE_GEMM_A2=0` rows were measured on
+2026-11-27 with all of that day's kernel work (verify GEMVs, A2 for all kinds, fused SwiGLU and multi-GEMV
+launches, nontemporal weight loads). At the start of that day: decode 40.1, `--draft 5` 97.3, cold prefill 1,139. The `--chunk 512`, `--draft 3`, Q8_0 KV and `--ctx` rows are from 2026-11-26. The small differences between the two
 `--draft 5` rows are within run-to-run variation of acceptance.
 
 ### Prefill engine A/B (`ie-run`, 2,049 synthetic tokens, chunk 1024)

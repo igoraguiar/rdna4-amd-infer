@@ -2,6 +2,7 @@
 # RX 7900 XTX / Qwen3.8-27B UD-Q4_K_XL starting profile.
 #   sh engine/serve-gfx1100.sh [MODEL.gguf] [ie-serve options]
 # Defaults: 8K context, 1024-token prefill chunks, no drafts, fp16 KV.
+# --draft-pmin 0.45 (used with --draft D): 104.6 vs 101.8 tok/s at --draft 5 on 6 chat prompts (0.6 engine default).
 # (1024 measured ~6% faster than 512 on the 2,049-token synthetic prompt: 1,166 vs
 #  1,099-1,108 tok/s; the arena grows ~120 MB, still ~4.3 GB free on a 25 GB card.)
 # Extra options are last and override the defaults. IE_API_KEY is honored.
@@ -38,4 +39,4 @@ if [ ! -x "$engine_dir/build-gfx1100/ie-serve" ] || [ ! -f "$engine_dir/build-gf
 fi
 exec "$engine_dir/build-gfx1100/ie-serve" "$model_path" \
   --backend gpu --hsaco "$engine_dir/build-gfx1100/ie_kernels.hsaco" \
-  --host 127.0.0.1 --port 8090 --ctx 8192 --chunk 1024 --draft 0 "$@"
+  --host 127.0.0.1 --port 8090 --ctx 8192 --chunk 1024 --draft 0 --draft-pmin 0.45 "$@"
