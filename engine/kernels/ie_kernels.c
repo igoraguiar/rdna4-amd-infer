@@ -4129,6 +4129,37 @@ static inline u32 al_trow(const G u8 *tr, u32 j, u32 key, u32 pos) {
   return key < pos || key - pos > tr[TR_DEP + j] ? key : pos + tr[TR_PATH + 16u * j + (key - pos)];
 }
 #endif
+/* AL_NAT (gfx1100, f16 KV; default 1): the WMMAs of ie_attn_long in native gfx11 form. The bridge (ie_wmma_gfx11.inc)
+ * replicates the operands with 16 ds_bpermute and moves the accumulator to and from the native layout (32 more) on
+ * every WMMA; here the operands are built in the bridge's own K order (al_n16: halves 0-3 of the low-half-wave
+ * lane's 8, 0-3 of the high one's, 4-7, 4-7), the K rows' partner half by v_permlanex16, and the accumulators stay
+ * native across a whole chain (one conversion at its end). The same inputs in the same order: bitwise the same. */
+#if defined(__gfx1100__) && !defined(IE_KV_QUANT) && !defined(IE_MEGA)
+#ifndef AL_NAT
+#define AL_NAT 1
+#endif
+#else
+#undef AL_NAT
+#define AL_NAT 0
+#endif
+#if AL_NAT
+static inline __attribute__((always_inline)) ie11_h16 al_n16(h8 lo, h8 hi) {
+  return (ie11_h16){lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3], lo[4], lo[5], lo[6], lo[7], hi[4], hi[5], hi[6], hi[7]};
+}
+static inline __attribute__((always_inline)) h8 al_x16(h8 x) { /* the value of lane l ^ 16 */
+  const u32x4 u = __builtin_bit_cast(u32x4, x);
+  u32x4 r;
+#pragma unroll
+  for (u32 i = 0; i < 4u; i++) r[i] = (u32)__builtin_amdgcn_permlanex16((int)u[i], (int)u[i], 0x76543210u, 0xfedcba98u, false, false);
+  return __builtin_bit_cast(h8, r);
+}
+static inline __attribute__((always_inline)) v8f al_wn(ie11_h16 a, ie11_h16 b, v8f c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+static inline __attribute__((always_inline)) v8f al_from_n(v8f c) {
+  return __builtin_bit_cast(v8f, ie11_from_native(__builtin_bit_cast(ie11_i8, c)));
+}
+#endif
 static inline __attribute__((always_inline)) void al_body(const G float *q, const G kvt *kc, const G kvt *vc, G float *part, G float *out, u32 pos, u32 n_head,
                     u32 n_kv, u32 T, u32 npg, G u32 *count, G u32 *gcount, u32 gmax, G u8 *oq, const G float *gate,
                     u32 gstride, u32 qst, u32 ost, u32 oqst, u32 gst, u32 pstride, const int early, const G u8 *tr) {
@@ -4255,8 +4286,21 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
       const h8 bh = *(const LDSP h8 *)(qh + rl * AL_QS + 128u * hl + 8u * ks);
       const h8 bl = *(const LDSP h8 *)(ql + rl * AL_QS + 128u * hl + 8u * ks);
 #if !defined(IE_KV_QUANT)
+#if AL_NAT
+      (void)bh, (void)bl;
+      {
+        const h8 kp = al_x16(kr[ks]);
+        const ie11_h16 an = al_n16(hl ? kp : kr[ks], hl ? kr[ks] : kp);
+        const LDSP f16 *qr = qh + rl * AL_QS + 8u * ks, *qlr = ql + rl * AL_QS + 8u * ks;
+        const ie11_h16 bhn = al_n16(*(const LDSP h8 *)qr, *(const LDSP h8 *)(qr + 128u));
+        const ie11_h16 bln = al_n16(*(const LDSP h8 *)qlr, *(const LDSP h8 *)(qlr + 128u));
+        s = al_wn(an, bhn, s); /* native layout until the end of the loop */
+        s = al_wn(an, bln, s);
+      }
+#else
       s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kr[ks], bh, s);
       s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kr[ks], bl, s);
+#endif
 #else
       h8 kh8, kl8; /* dequantized (exact in f32) and split into fp16 hi + lo */
       {
@@ -4274,6 +4318,9 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
       if (!(AL_DBG & 8)) s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kl8, bh, s);
 #endif
     }
+#if AL_NAT
+    s = al_from_n(s); /* the native accumulator back to the layout of the code below */
+#endif
   }
 #endif
   const u32 cmax = (wbeg && !sg) ? 63u : cpj;
@@ -4320,6 +4367,34 @@ static inline __attribute__((always_inline)) void al_body(const G float *q, cons
   for (u32 x = 1; x < 8u; x++) L += al_red[1][16u * x + rl];
   /* O = P V for the wave's columns 32 w + 16 dt + rl: the V slice of each key tile through a private transpose */
   v8f acc[2] = {zero, zero};
+#if AL_NAT
+  if (!tr) { /* native WMMAs (AL_NAT): the same tiles, operands and order as the loop below */
+    LDSP f16 *sc = (LDSP f16 *)(al_lds + AL_OFF_SC) + w * (AL_SCP * 32u * AL_SS);
+    const LDSP f16 *pp = (const LDSP f16 *)al_lds;
+#pragma unroll
+    for (u32 kt = 0; kt < 8u; kt++)
+      if (c0 + 16u * kt < kend && !(AL_DBG & 2)) {
+#pragma unroll
+        for (u32 e = 0; e < 8u; e++) {
+          sc[(16u * hl + e) * AL_SS + rl] = vr[kt][0][e];
+          sc[(16u * hl + 8u + e) * AL_SS + rl] = vr[kt][1][e];
+        }
+        __asm__ volatile(IE_WAIT_LDS ::: "memory");
+        const LDSP f16 *s0 = sc + rl * AL_SS, *s1 = sc + (16u + rl) * AL_SS;
+        const LDSP f16 *ph = pp + rl * AL_PS + 16u * kt, *plw = ph + 16u * AL_PS;
+        const ie11_h16 b0 = al_n16(*(const LDSP h8 *)s0, *(const LDSP h8 *)(s0 + 8u));
+        const ie11_h16 b1 = al_n16(*(const LDSP h8 *)s1, *(const LDSP h8 *)(s1 + 8u));
+        const ie11_h16 ah = al_n16(*(const LDSP h8 *)ph, *(const LDSP h8 *)(ph + 8u));
+        const ie11_h16 alw = al_n16(*(const LDSP h8 *)plw, *(const LDSP h8 *)(plw + 8u));
+        acc[0] = al_wn(ah, b0, acc[0]);
+        acc[0] = al_wn(alw, b0, acc[0]);
+        acc[1] = al_wn(ah, b1, acc[1]);
+        acc[1] = al_wn(alw, b1, acc[1]);
+        __asm__ volatile(IE_WAIT_LDS ::: "memory"); /* the reads before the next tile's writes */
+      }
+    acc[0] = al_from_n(acc[0]), acc[1] = al_from_n(acc[1]);
+  } else
+#endif
   {
     LDSP f16 *sc = (LDSP f16 *)(al_lds + AL_OFF_SC) + w * (AL_SCP * 32u * AL_SS);
     const LDSP f16 *pp = (const LDSP f16 *)al_lds;
