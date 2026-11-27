@@ -2191,7 +2191,18 @@ KERNEL ie_q8_f16n(const G u8 *X, G u32 *xh, u32 nb, u32 nx, u32 xs) {
  * K step 64 (2 blocks), one LDS buffer (row stride A5_S dwords). Waves 0-3 dequantize the weights to fp16 in natural
  * K order (thread = row t / 2, block 2 s + (t & 1)): 0x64xx halves (1024 + q) by v_perm, then q ds - dm (Q5_K) or
  * q d (ls - 32) (IQ4_XS, table + 128, -1152); the next step's dequant runs beside this step's WMMA. nb % 4 == 0. */
+/* A5_XS (default 1): rows of 32 dwords (no padding) with the 16-byte chunks XOR-swizzled by the row (chunk c of row r
+ * at c ^ (r & 7)): 40 KiB of LDS instead of 45, 3 workgroups per WGP instead of 2; 0: rows of 36 dwords */
+#ifndef A5_XS
+#define A5_XS 1
+#endif
+#if A5_XS
+#define A5_S 32u
+#define A5_CH(r_, c_) ((((c_) ^ ((r_) & 7u))) * 4u) /* dword offset of chunk c_ of row r_ */
+#else
 #define A5_S 36u /* LDS row stride, dwords (32 + 4) */
+#define A5_CH(r_, c_) ((c_) * 4u)
+#endif
 #define A5_R 64u
 #define A5_RG (A5_R / 32u)
 #define A5_TG (8u / A5_RG)
@@ -2292,8 +2303,9 @@ static inline __attribute__((always_inline)) void a5_dq(const a5w *r, const u32 
 #pragma unroll
   for (u32 wi = 0; wi < 4u; wi++) a5_word(r, kind, wi, ds2, dm2, ow);
 }
-static inline __attribute__((always_inline)) a5_h16 a5_frag(const LDSP u32 *p) {
-  const u32x4 x0 = *(const LDSP u32x4 *)p, x1 = *(const LDSP u32x4 *)(p + 4);
+static inline __attribute__((always_inline)) a5_h16 a5_frag(const LDSP u32 *base, u32 row, u32 c0) {
+  const LDSP u32 *rp = base + row * A5_S; /* chunks c0, c0 + 1 of the row (8 dwords) */
+  const u32x4 x0 = *(const LDSP u32x4 *)(rp + A5_CH(row, c0)), x1 = *(const LDSP u32x4 *)(rp + A5_CH(row, c0 + 1u));
   return __builtin_bit_cast(a5_h16, (a5_u32x8)__builtin_shufflevector(x0, x1, 0, 1, 2, 3, 4, 5, 6, 7));
 }
 static inline __attribute__((always_inline)) void a5_math(f8 acc[2][4], u32 rg, u32 tg, u32 l) {
@@ -2302,9 +2314,9 @@ static inline __attribute__((always_inline)) void a5_math(f8 acc[2][4], u32 rg, 
     const u32 off = 16u * (f >> 1) + 8u * (f & 1u);
     a5_h16 af[2], bf[4];
 #pragma unroll
-    for (u32 i = 0; i < 2u; i++) af[i] = a5_frag(a5_w + (32u * rg + 16u * i + (l & 15u)) * A5_S + off);
+    for (u32 i = 0; i < 2u; i++) af[i] = a5_frag(a5_w, 32u * rg + 16u * i + (l & 15u), off >> 2);
 #pragma unroll
-    for (u32 j = 0; j < 4u; j++) bf[j] = a5_frag(a5_x + (64u * tg + 16u * j + (l & 15u)) * A5_S + off);
+    for (u32 j = 0; j < 4u; j++) bf[j] = a5_frag(a5_x, 64u * tg + 16u * j + (l & 15u), off >> 2);
 #pragma unroll
     for (u32 i = 0; i < 2u; i++)
 #pragma unroll
@@ -2369,15 +2381,15 @@ static inline __attribute__((always_inline)) void a5_body(const G u32 *qw, const
       for (u32 q = 0; q < 2u; q++) {
         a5_bar(); /* the previous step's math is done with LDS */
         if (dqw) {
-          LDSP u32 *wd = a5_w + sl * A5_S + 16u * c;
+          LDSP u32 *wd = a5_w + sl * A5_S;
 #pragma unroll
-          for (u32 v = 0; v < 4u; v++) *(LDSP u32x4 *)(wd + 4u * v) = (u32x4){ow[4 * v], ow[4 * v + 1], ow[4 * v + 2], ow[4 * v + 3]};
+          for (u32 v = 0; v < 4u; v++) *(LDSP u32x4 *)(wd + A5_CH(sl, 4u * c + v)) = (u32x4){ow[4 * v], ow[4 * v + 1], ow[4 * v + 2], ow[4 * v + 3]};
           if (s + q + 2u < ns) a5_fetchw(&R[q], s + q + 2u, wq, hw, sw, dd, kind);
         }
 #pragma unroll
         for (u32 v = 0; v < A5_NX; v++) {
           const u32 i = t0 + 256u * v;
-          *(LDSP u32x4 *)(a5_x + (i >> 3) * A5_S + 4u * (i & 7u)) = rx[v];
+          *(LDSP u32x4 *)(a5_x + (i >> 3) * A5_S + A5_CH(i >> 3, i & 7u)) = rx[v];
         }
         if (s + q + 1u < ns) {
 #pragma unroll
@@ -2407,6 +2419,12 @@ static inline __attribute__((always_inline)) void a5_body(const G u32 *qw, const
   }
 #undef A5_PID
 }
+#ifndef A5_WPE
+#define A5_WPE 6 /* amdgpu_waves_per_eu (0: the compiler's choice): with A5_XS, 3 workgroups per WGP need 6 (240 VGPRs) */
+#endif
+#if A5_WPE
+__attribute__((amdgpu_waves_per_eu(A5_WPE, A5_WPE)))
+#endif
 KERNEL ie_gemm_a5(const G u32 *qw0, const G u16 *qs0, const G u32 *xh, G u8 *Y, u32 rows, u32 nb, const G u32 *list,
                   const G u32 *offs, u32 np, u32 qwn, u32 qsn, u32 nx, u32 ys, u32 xdiv, u32 kind, const G u8 *res, u32 rs) {
   const u32 e = list ? __builtin_amdgcn_workgroup_id_y() : 0u;
