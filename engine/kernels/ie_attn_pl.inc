@@ -38,6 +38,9 @@
 #endif
 #if defined(IE_KV_Q8) || defined(PL_W8)
 #define PL_ATTR __attribute__((amdgpu_waves_per_eu(8, 8)))
+#elif defined(__gfx1100__) && !defined(PL_W0)
+/* gfx1100: 6 waves per SIMD (240 VGPRs, was 242: 5) = 3 workgroups per WGP with the 32 KiB of LDS */
+#define PL_ATTR __attribute__((amdgpu_waves_per_eu(6, 6)))
 #else
 #define PL_ATTR
 #endif
