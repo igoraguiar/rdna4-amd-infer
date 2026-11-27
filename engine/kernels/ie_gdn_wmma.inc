@@ -247,6 +247,24 @@ KERNEL ie_gdn_wy_wmma(const G float *qk, const G float *vv, const G float *bg, G
   if (w < 6u && (tr == 0u || n > 16u)) {
     const LDSP __bf16 (*ah_p)[136] = is_qk ? (const LDSP __bf16 (*)[136])gw_wy_u.q.qh : (const LDSP __bf16 (*)[136])gw_wy_kh;
     const LDSP __bf16 (*al_p)[136] = is_qk ? (const LDSP __bf16 (*)[136])gw_wy_u.q.ql : (const LDSP __bf16 (*)[136])gw_wy_kl;
+#if defined(__gfx1100__)
+    /* native gfx11 operands in the bridge's K order (both half-waves load the 16 values of their row: halves 0-3 of
+     * columns 16 kd .., 0-3 of 16 kd + 8 .., 4-7, 4-7) and the accumulator native over the 8 steps: the same WMMAs
+     * as gw_wmma_pair through ie11_wmma_bf16_pair, without its 64 ds_bpermute per pair (bitwise the same) */
+#define GW_N16(p_) ({ const gw_bf8 lo_ = *(const LDSP gw_bf8 *)(p_), hi_ = *(const LDSP gw_bf8 *)((p_) + 8u); \
+      __builtin_bit_cast(ie11_s16, (__bf16 __attribute__((ext_vector_type(16)))){lo_[0], lo_[1], lo_[2], lo_[3], hi_[0], hi_[1], hi_[2], hi_[3], \
+                                                                                 lo_[4], lo_[5], lo_[6], lo_[7], hi_[4], hi_[5], hi_[6], hi_[7]}); })
+#pragma unroll
+    for (u32 kd = 0; kd < 8u; kd++) {
+      const ie11_s16 ah = GW_N16(&ah_p[16u * tr + rl][16u * kd]), al = GW_N16(&al_p[16u * tr + rl][16u * kd]);
+      const ie11_s16 bh = GW_N16(&gw_wy_kh[16u * tc + rl][16u * kd]), bl = GW_N16(&gw_wy_kl[16u * tc + rl][16u * kd]);
+      acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bh, acc);
+      acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bl, acc);
+      acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(al, bh, acc);
+    }
+#undef GW_N16
+    acc = __builtin_bit_cast(gw_f8, ie11_from_native(__builtin_bit_cast(ie11_i8, acc)));
+#else
 #pragma unroll
     for (u32 kd = 0; kd < 8u; kd++) {
       const gw_bf8 ah = *(const LDSP gw_bf8 *)&ah_p[16u * tr + rl][16u * kd + 8u * hl];
@@ -255,6 +273,7 @@ KERNEL ie_gdn_wy_wmma(const G float *qk, const G float *vv, const G float *bg, G
       const gw_bf8 bl = *(const LDSP gw_bf8 *)&gw_wy_kl[16u * tc + rl][16u * kd + 8u * hl];
       acc = gw_wmma_pair(ah, al, bh, bl, acc);
     }
+#endif
   }
   lbarrier(); /* gw_wy_u.q reads complete before gw_wy_u.L writes */
 
