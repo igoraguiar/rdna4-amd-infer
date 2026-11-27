@@ -1,4 +1,36 @@
-# gfx1100: Q5_1 KV cache, exact MTP with quantized KV, startup VRAM warning — next: speed
+# gfx1100 KV cache handoff
+
+## Resume here
+
+Use the local `gfx1100-qwen38-poc` branch in `/home/igor/opt/rdna4-amd-infer`. The latest implementation commit
+is `5c09439`. Three items from the original plan are complete and tested on the RX 7900 XTX.
+
+| Step | Completed work | Commit |
+|---|---|---|
+| 1 | Q4 and Q5 prompt attention | `e3e6daa` |
+| 2 | Kernel module ABI checks at load | `7738735` |
+| 3 | Native gfx11 WMMA for quantized decode at head dimension 256 | `5c09439` |
+
+**Open work**
+
+- **4. Independent K and V formats**, if selected. The current launcher chooses one format for both arrays.
+  The proposed Q8_0 keys with Q5_1 values would use 29 KiB/token on Qwen3.8-27B. Quality and speed still need
+  measurement. Start with the shared `kvrowb` in `engine/src/hip.c` and `KVR`/`KVROWP` in `engine/kernels/ie_kernels.c`.
+- **5. Verify Q5 at head dimension 128.** This is the next validation task if mixed K/V is deferred.
+  Use a Qwen3 model with 128-dimensional heads, compare Q5 logits with FP16 KV on identical prompt tokens,
+  and check chunked output against single-token output. The current `attn_long_bench.py` accepts only head dimension
+  256. Leave rotation off for Qwen3. The earlier handoff contains the [KLD recipe](2026-11-27-14-31-48-gfx1100-kv-quant.md#how-to-measure-the-scratch-scripts-may-be-gone).
+- **6. Optional gfx12/Windows Q5 packaging** remains open.
+
+Run this from the repository root to build the main binaries, FP16 module and all three quantized variants together.
+
+```sh
+make -C engine -j4 gfx1100-q8 gfx1100-q5 gfx1100-q4
+```
+
+`make -C engine gfx1100-check` builds the regression fixtures and runs the gfx1100 suite. The follow-ups below give
+the measured baselines and commands for the quantized attention checks. The last 13-prompt chat comparison used
+`/tmp/quant-decode-wmma/identity.py` and `prompts.json` in the same directory.
 
 ## Follow-up on prompt speed
 
@@ -75,10 +107,9 @@ LD_LIBRARY_PATH=/opt/rocm/lib OPENBLAS_NUM_THREADS=1 python3 tools/attn_long_ben
   --pos 15,127,1022,3001 --T 2,4,6,8,15 --dist peaked --gate --oq
 ```
 
-Step 4, independent K and V formats, is conditional on wanting a different quality/memory tradeoff.
-Step 5 is verification of Q5 at head dimension 128.
+## Original handoff at `24f1595`
 
-## Original handoff
+The remaining sections record the state before steps 1–3. Use “Resume here” above for the current work list.
 
 Branch `gfx1100-qwen38-poc`. Nothing has been pushed.
 Previous handoff: `2026-11-27-14-31-48-gfx1100-kv-quant.md`. Its plan step 1 (Q5_1) is done. Step 2 (separate K and V
@@ -158,7 +189,7 @@ handoff predicted a Q5_1 KLD of ~2-3e-4. With rotation it landed at the top of t
 - Free VRAM depends on `--chunk`: the engine default of 512 leaves ~180 MB more than 1024 (4.44 vs 4.25 GB). It also
   moves a little with the compositor. So the printed limit can move by one step between runs.
 
-## Next, in the recommended order
+## Original recommendations
 
 1. **Q5_1/4-bit prompt attention in `ie_attn_pl` (biggest win).** `ie_attn_pl.inc` is compiled out under `IE_KV_Q4`
    (`kernels/ie_kernels.c`, the `#if !defined(IE_KV_Q4) && !defined(IE_SALUKI_ATTN_MP)` around the include, ~line 9039
@@ -179,7 +210,8 @@ handoff predicted a Q5_1 KLD of ~2-3e-4. With rotation it landed at the top of t
    native loop (the fp16 one shows how: rows `2 v + hl`). A riskier idea from the previous handoff: compute Q·Kᵀ
    directly on int8 K with gfx11 int8 WMMA (the same rate as fp16) and skip dequantizing K.
 4. **Separate K and V formats (the previous step 2, now lower).** Q5_1 + rotation is at 3.0e-4 KLD for 70% of q8's
-   memory. K q8_0 + V Q5_1 would be 928 bytes per position and layer, with KLD between the two. It needs separate
+   memory. K q8_0 + V Q5_1 would use 1,856 bytes per position and attention layer for both arrays (1,088 K + 768 V).
+   The proposed quality comparison is against both uniform formats. It needs separate
    `KVROWP`/`KVR` for kc and vc and separate host row sizes. Only worth it if the user wants more quality at a given
    size.
 5. **Verify the hd-128 Q5 path.** `ie_attn_long128.inc` (Qwen3 models) has the Q5 change, but nothing ran it. The bench
