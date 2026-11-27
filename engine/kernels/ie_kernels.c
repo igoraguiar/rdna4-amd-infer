@@ -8761,19 +8761,15 @@ static inline __attribute__((always_inline)) void sw1_rows(u32 kind, u32 g, cons
 /* One token of up to 4 GEMVs of the same Q8 input (each any kind sw1_rows takes) as one launch (src/hip.c
  * multi1_fuse): workgroups g_end[j - 1] .. g_end[j] - 1 do matrix j, 8 rows each, with the row functions of the
  * one-token GEMVs: bitwise the separate launches. */
-typedef struct {
-  const G u32 *qw[4];
-  const G u16 *qs[4];
-  G float *y[4];
-  u32 kind[4], rows[4], g_end[4];
-} gm1_set;
-KERNEL ie_gemv_multi1(gm1_set m, const G u8 *xq, u32 nb) {
-  const u32 wg = wgid();
-  if (wg < m.g_end[0]) sw1_rows(m.kind[0], wg, m.qw[0], m.qs[0], xq, m.y[0], m.rows[0], nb);
-  else if (wg < m.g_end[1]) sw1_rows(m.kind[1], wg - m.g_end[0], m.qw[1], m.qs[1], xq, m.y[1], m.rows[1], nb);
-  else if (wg < m.g_end[2]) sw1_rows(m.kind[2], wg - m.g_end[1], m.qw[2], m.qs[2], xq, m.y[2], m.rows[2], nb);
-  else if (wg < m.g_end[3]) sw1_rows(m.kind[3], wg - m.g_end[2], m.qw[3], m.qs[3], xq, m.y[3], m.rows[3], nb);
+#define GM1_P(j) const G u32 *qw##j, const G u16 *qs##j, G float *y##j, u32 k##j, u32 r##j, u32 e##j
+KERNEL ie_gemv_multi1(GM1_P(0), GM1_P(1), GM1_P(2), GM1_P(3), const G u8 *xq, u32 nb) {
+  const u32 wg = wgid(); /* e0 .. e3: the end of each matrix's workgroups */
+  if (wg < e0) sw1_rows(k0, wg, qw0, qs0, xq, y0, r0, nb);
+  else if (wg < e1) sw1_rows(k1, wg - e0, qw1, qs1, xq, y1, r1, nb);
+  else if (wg < e2) sw1_rows(k2, wg - e1, qw2, qs2, xq, y2, r2, nb);
+  else if (wg < e3) sw1_rows(k3, wg - e2, qw3, qs3, xq, y3, r3, nb);
 }
+#undef GM1_P
 static LDS u32 sw1_last;
 KERNEL ie_gemv_swiglu1(u32 k0, const G u32 *qw0, const G u16 *qs0, u32 rows0, u32 g0, u32 k1, const G u32 *qw1,
                        const G u16 *qs1, u32 rows1, u32 g1, const G u8 *xq, G float *y0, G float *y1, G float *yo,

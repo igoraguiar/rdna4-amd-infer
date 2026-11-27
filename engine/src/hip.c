@@ -4533,7 +4533,9 @@ static u32 multi1_fuse(gpu_backend *b, u32 i, u32 i1) {
   for (u32 j = n; j < 4u; j++) m.g_end[j] = ge;
   void *A = b->arena + g->bufs[f->a].off + f->aoff;
   u32 nb = f->w->nb;
-  void *args[] = {&m, &A, &nb};
+  void *args[] = {&m.qw[0], &m.qs[0], &m.y[0], &m.kind[0], &m.rows[0], &m.g_end[0], &m.qw[1], &m.qs[1], &m.y[1], &m.kind[1],
+                  &m.rows[1], &m.g_end[1], &m.qw[2], &m.qs[2], &m.y[2], &m.kind[2], &m.rows[2], &m.g_end[2], &m.qw[3],
+                  &m.qs[3], &m.y[3], &m.kind[3], &m.rows[3], &m.g_end[3], &A, &nb};
   tr_span(g, i, n);
   launch(b, K_GEMV_MULTI1, ge >= 253u && ge <= 256u ? 257u : ge, args);
   return n;
