@@ -123,6 +123,7 @@ cd engine
 | `--dry-multiplier M` (`--dry-base`, `--dry-allowed-length`) | Loop penalty for long repeated spans. Sampling only (temperature > 0). |
 | `--queue N` | Maximum waiting requests (default 8). Beyond that the server returns HTTP 503. |
 | `--show-template` | Prints the model's chat template and exits. |
+| `IE_SPEED_LOG=S` (env) | Live speed on stderr every S seconds (fractions allowed; off by default): `prefill: done/total tokens, N tok/s` while a prompt is processed and `[id] decode: N tokens, X tok/s (Y over the last Z s)` while it generates. The prefill line synchronizes the GPU after each chunk, which can slow prefill slightly, so leave it off for benchmarks. Example: `IE_SPEED_LOG=2 sh engine/serve-gfx1100.sh`. Each request's summary line reports prefill and decode tok/s without it. |
 | `--lora FILE`, `--mmproj FILE`, `--dflash FILE` | Exist in the engine but are **not validated on gfx1100**. The vision path is excluded from this port. |
 
 ### 4.4 `ie-run` options

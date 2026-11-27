@@ -8,6 +8,8 @@
 #  1,099-1,108 tok/s; the arena grows ~120 MB, still ~4.3 GB free on a 25 GB card.)
 # Extra options are last and override the defaults. IE_API_KEY is honored.
 # Before starting, prints an overview on stderr: GGUF (name, size, path, symlink target), ROCm, IE_* env, full command.
+# IE_SPEED_LOG=S: live prefill/decode tok/s on stderr every S seconds (off by default; the prefill line
+#   synchronizes each chunk, so leave it off for benchmarks), e.g. IE_SPEED_LOG=2 sh engine/serve-gfx1100.sh
 set -eu
 hub_cache=${HF_HUB_CACHE:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub}
 model_path=${MODEL_GGUF:-$hub_cache/models--unsloth--Qwen3.8-27B-GGUF/snapshots/4af51b3542f775b0a8e4b310bfb3f17e01c306c9/Qwen3.8-27B-UD-Q4_K_XL.gguf}
