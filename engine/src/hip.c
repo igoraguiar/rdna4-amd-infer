@@ -281,7 +281,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_GEMV_RAW_Q2K_TR16, K_GEMV_RAW_IQ2XXS_TR16, K_GEMV_RAW_IQ2XS_TR16, K_GEMV_RAW_IQ3XXS_TR16, K_GEMV_RAW_IQ1S_TR16, K_GEMV_RAW_IQ2S_TR16, K_GEMV_RAW_IQ1M_TR16, K_GEMV_RAW_IQ3S_TR16,
        K_GEMV_RAW_TR16_M, K_GEMV_RAW_SWIGLU_TR16, K_ATTN_LONG_MP, K_Q_SCALE_F16, K_GEMV_Q4K_SWIGLU,
        K_GEMV_IQ4NL, K_GEMV_IQ4NL_TR, K_GEXP_RAW, K_GEXP_RAW_T, K_GEMM_RQ_EXP_IQ3XXS, K_ADD_T, K_KV_T,
-       K_VCLIP, K_ATTN_RES, K_LOOP_GATE, K_SCONV, K_SCONV_RING, K_REL_ATTN, K_REL_ATTN_PF, K_SITU, K_LOGIT_CAP, K_GEMM_A5, K_Q8_F16N, K_GEMV_SWIGLU1,
+       K_VCLIP, K_ATTN_RES, K_LOOP_GATE, K_SCONV, K_SCONV_RING, K_REL_ATTN, K_REL_ATTN_PF, K_SITU, K_LOGIT_CAP, K_GEMM_A5, K_Q8_F16N, K_GEMV_SWIGLU1, K_GEMV_MULTI1,
        K_SALUKI_LORA_B, K_SALUKI_IQ2XXS_TR8, K_SALUKI_ATTN_LONG_MP, K_SALUKI_IQ1S_Q8_TR8, K_SALUKI_GDN1P,
        K_SALUKI_IQ2S_TR8, K_SALUKI_IQ1S_TR8, K_SALUKI_IQ1S_DOWN_TR8, K_SALUKI_LORA_B_T32, K_SALUKI_IQ2XXS_TR9,
        K_SALUKI_LORA_A_T4, K_SALUKI_LORA_A_T1, K_SALUKI_LORA_A_V4,
@@ -408,7 +408,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_gemv_raw_tr16_m", "ie_gemv_raw_swiglu_tr16", "ie_attn_long_mp", "ie_q_scale_f16", "ie_gemv_q4k_swiglu",
                "ie_gemv_iq4nlq8", "ie_gemv_iq4nlq8_tr", "ie_gexp_raw", "ie_gexp_raw_t", "ie_gemm_rq_exp_iq3xxs",
                "ie_add_t", "ie_kv_store_t", "ie_vclip", "ie_attn_res", "ie_loop_gate", "ie_sconv",
-               "ie_sconv_ring_store", "ie_rel_attn", "ie_rel_attn_pf", "ie_situ", "ie_logit_cap", "ie_gemm_a5", "ie_q8_f16n", "ie_gemv_swiglu1",
+               "ie_sconv_ring_store", "ie_rel_attn", "ie_rel_attn_pf", "ie_situ", "ie_logit_cap", "ie_gemm_a5", "ie_q8_f16n", "ie_gemv_swiglu1", "ie_gemv_multi1",
                "ie_saluki_lora_b", "ie_saluki_iq2xxs_tr8_r4", "ie_saluki_attn_long_mp", "ie_saluki_iq1s_q8_tr8", "ie_saluki_gdn1p",
                "ie_saluki_iq2s_tr8", "ie_saluki_iq1s_tr8", "ie_saluki_iq1s_down_tr8", "ie_saluki_lora_b_t32", "ie_saluki_iq2xxs_tr9",
                "ie_saluki_lora_a_t4", "ie_saluki_lora_a_t1", "ie_saluki_lora_a_v4",
@@ -762,6 +762,7 @@ typedef struct {
   int has_q_scale_f16;     /* the code object has ie_q_scale_f16 (scaled fp16 Q prepass for 4-WG/WGP ie_attn_pl) */
   void *sw1_cnt;           /* ie_gemv_swiglu1's per-block counters */
   u32 sw1_cnt_n;
+  int has_multi1;          /* ie_gemv_multi1 (one token: up to 4 GEMVs of one input in one launch) */
   int has_swiglu1;         /* ie_gemv_swiglu1 (one token: gate + up + SwiGLU + Q8 of the K-quant / Q8 kinds) */
   int has_q4k_swiglu;      /* the code object has ie_gemv_q4k_swiglu (fused MAT_Q4K gate+up+SwiGLU+Q8, T <= 16) */
   int attn_long;           /* use ie_attn_long for the tokens at positions >= long_min (hd 256; IE_ATTN_LONG=0: never) */
@@ -2651,6 +2652,10 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_q_scale_f16 = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
+    if (i == K_GEMV_MULTI1) {
+      b->has_multi1 = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
+      continue;
+    }
     if (i == K_GEMV_SWIGLU1) {
       b->has_swiglu1 = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
@@ -4483,12 +4488,6 @@ static u32 raw_swiglu_fuse(gpu_backend *b, u32 i, u32 i1, u32 T) {
   }
   return n_ops;
 }
-/* IE_SWIGLU1=0: one-token gate + up + SwiGLU stay 2-3 launches */
-static int swiglu1_on(void) {
-  static int on = -1;
-  if (on < 0) on = !(getenv("IE_SWIGLU1") && getenv("IE_SWIGLU1")[0] == '0');
-  return on;
-}
 /* MAT_* kind of a GEMV op ie_gemv_swiglu1 takes (else -1) */
 static int sw1_kind(const op *o) {
   if (!o->w) return -1;
@@ -4497,6 +4496,53 @@ static int sw1_kind(const op *o) {
       (k == OP_GEMV_Q5K && mk_ == MAT_Q5K) || (k == OP_GEMV_IQ4XS && mk_ == MAT_IQ4XS))
     return mk_;
   return -1;
+}
+/* IE_MULTI1=0: one-token GEMVs of the same input stay separate launches */
+static int multi1_on(void) {
+  static int on = -1;
+  if (on < 0) on = !(getenv("IE_MULTI1") && getenv("IE_MULTI1")[0] == '0');
+  return on;
+}
+/* One token: 2 to 4 consecutive GEMVs (kinds of sw1_kind) of the same input, no bias, residual or fused norm, as
+ * one ie_gemv_multi1 launch. A gate + up + SwiGLU run is left to swiglu1_fuse. Returns the ops done (0: none). */
+static u32 multi1_fuse(gpu_backend *b, u32 i, u32 i1) {
+  const graph *g = b->g;
+  const op *f = &g->ops[i];
+  struct { const void *qw[4], *qs[4]; void *y[4]; u32 kind[4], rows[4], g_end[4]; } m;
+  memset(&m, 0, sizeof m);
+  u32 n = 0, ge = 0;
+  for (u32 j = i; j < i1 && n < 4u; j++) {
+    const op *o = &g->ops[j];
+    const int k = sw1_kind(o);
+    if (k < 0 || b->d[j].nw || b->d[j].bias || o->v || o->res >= 0) break;
+    if (o->a != f->a || o->aoff != f->aoff || o->w->nb != f->w->nb || !buf_disjoint(g, o->a, o->b)) break;
+    if (j + 1u < i1 && g->ops[j + 1u].kind == OP_SWIGLU) break; /* [gate | up] + SwiGLU: swiglu1_fuse */
+    if (j + 2u < i1 && g->ops[j + 2u].kind == OP_SWIGLU && sw1_kind(&g->ops[j + 1u]) >= 0) break;
+    int clash = 0; /* the outputs of the set must not overlap each other */
+    for (u32 q = i; q < j; q++)
+      if (g->ops[q].b == o->b && !(g->ops[q].boff + 4u * g->ops[q].w->rows <= o->boff || o->boff + 4u * o->w->rows <= g->ops[q].boff)) clash = 1;
+    if (clash) break;
+    m.qw[n] = b->d[j].w0, m.qs[n] = b->d[j].w1;
+    m.y[n] = b->arena + g->bufs[o->b].off + o->boff;
+    m.kind[n] = (u32)k, m.rows[n] = o->w->rows;
+    ge += ie_gemv_ngroups(o->w->rows);
+    m.g_end[n] = ge;
+    n++;
+  }
+  if (n < 2u) return 0;
+  for (u32 j = n; j < 4u; j++) m.g_end[j] = ge;
+  void *A = b->arena + g->bufs[f->a].off + f->aoff;
+  u32 nb = f->w->nb;
+  void *args[] = {&m, &A, &nb};
+  tr_span(g, i, n);
+  launch(b, K_GEMV_MULTI1, ge >= 253u && ge <= 256u ? 257u : ge, args);
+  return n;
+}
+/* IE_SWIGLU1=0: one-token gate + up + SwiGLU stay 2-3 launches */
+static int swiglu1_on(void) {
+  static int on = -1;
+  if (on < 0) on = !(getenv("IE_SWIGLU1") && getenv("IE_SWIGLU1")[0] == '0');
+  return on;
 }
 /* One token: [gate | up] + OP_SWIGLU (2 ops) or gate + up + OP_SWIGLU (3 ops) as one ie_gemv_swiglu1 launch
  * (bitwise the same results). Returns the ops done (0: not this pattern). */
@@ -9405,6 +9451,16 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
     /* one token: gate + up + SwiGLU + Q8 of the K-quant / Q8 kinds in one launch (ie_gemv_swiglu1) */
     if (T == 1u && !nobatch && !mk.rec && b->has_swiglu1 && swiglu1_on() && !gdump_on() && sw1_kind(&g->ops[i]) >= 0) {
       const u32 n = swiglu1_fuse(b, i, i1);
+      if (n) {
+        if (b->prof)
+          for (u32 j = i; j < i + n; j++)
+            if (j < g->n_main || b->prof == 3) HIP(H.EventRecord(b->pev[j], NULL));
+        i += n - 1u;
+        continue;
+      }
+    }
+    if (T == 1u && !nobatch && !mk.rec && b->has_multi1 && multi1_on() && !gdump_on() && sw1_kind(&g->ops[i]) >= 0) {
+      const u32 n = multi1_fuse(b, i, i1);
       if (n) {
         if (b->prof)
           for (u32 j = i; j < i + n; j++)
