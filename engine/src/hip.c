@@ -3306,7 +3306,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
     }
     size_t mk = 0; /* the largest Q4_K K (fp16 bytes per token), or scaled fp16 Q for ie_attn_pl */
     for (uint32_t i = 0; i < g->n_ops; i++)
-      if ((g->ops[i].kind == OP_GEMV_Q4K || (a2_on() && b->has_a5 && (g->ops[i].kind == OP_GEMV_Q5K || g->ops[i].kind == OP_GEMV_IQ4XS))) &&
+      if ((g->ops[i].kind == OP_GEMV_Q4K || (a2_on() && b->has_a5 && (g->ops[i].kind == OP_GEMV_Q5K || g->ops[i].kind == OP_GEMV_IQ4XS || g->ops[i].kind == OP_GEMV_Q6K || g->ops[i].kind == OP_GEMV_Q8))) &&
           (size_t)g->ops[i].w->nb * 64u > mk)
         mk = (size_t)g->ops[i].w->nb * 64u; /* ie_gemm_a5's panels: the same T x nb x 64 bytes */
     if (b->has_pl && m->hd == 256u && (size_t)m->n_head * 512u > mk) mk = (size_t)m->n_head * 512u;
@@ -4790,6 +4790,38 @@ static int embed_batch_on(void) {
 
 /* The RMSNorm of T rows (OP_RMSNORM, and the norm of a GEMV with a fused norm run on several tokens):
  * y = x / rms(x) * w (Bout may be NULL), Q: its Q8 form (or NULL). distinct: x and Bout are different buffers. */
+/* ie_gemm_a5 (IE_GEMM_A2=1): fp16 panels of the Q8 rows A (ie_q8_f16n, once per run of GEMMs on the same rows with
+ * no other launch between), then the GEMM of T tokens. xs, ys, rs: byte strides. kind: MAT_Q5K, MAT_IQ4XS, MAT_Q4K, MAT_Q6K, MAT_Q8. */
+static void a5_launch(gpu_backend *b, void *w0, void *w1, void *A, void *B, void *R, u32 rows, u32 nb, u32 T, u32 xs,
+                      u32 ys, u32 rs, u32 kind) {
+  void *X = b->xh, *nul = NULL;
+  u32 zero = 0u, one = 1u;
+  if (mk.rec || b->xh_src != A || b->xh_t != T || b->xh_nb != nb || b->xh_xs != xs || b->xh_n != launch_n) {
+    void *ca[] = {&A, &X, &nb, &T, &xs};
+    launch(b, K_Q8_F16N, (nb * T + 255u) / 256u, ca);
+  }
+  void *aa[] = {&w0, &w1, &X, &B, &rows, &nb, &nul, &nul, &T, &zero, &zero, &T, &ys, &one, &kind, &R, &rs};
+  launch_t(b, K_GEMM_A5, (rows + 63u) / 64u, (T + 255u) / 256u, aa);
+  b->xh_src = B == A ? NULL : A, b->xh_t = T, b->xh_nb = nb, b->xh_xs = xs, b->xh_n = launch_n;
+}
+/* IE_GEMM_A2_Q8=0: with IE_GEMM_A2=1, Q8_0 prompt GEMMs keep ie_gemm_q8r */
+static int a2_q8_on(void) {
+  static int on = -1;
+  if (on < 0) on = !(getenv("IE_GEMM_A2_Q8") && getenv("IE_GEMM_A2_Q8")[0] == '0');
+  return on;
+}
+/* IE_GEMM_A2_Q6K=0: with IE_GEMM_A2=1, Q6_K prompt GEMMs keep ie_gemm_q6kr */
+static int a2_q6k_on(void) {
+  static int on = -1;
+  if (on < 0) on = !(getenv("IE_GEMM_A2_Q6K") && getenv("IE_GEMM_A2_Q6K")[0] == '0');
+  return on;
+}
+/* IE_GEMM_A2_Q4K=0: with IE_GEMM_A2=1, Q4_K prompt GEMMs keep ie_gemm_q4kr */
+static int a2_q4k_on(void) {
+  static int on = -1;
+  if (on < 0) on = !(getenv("IE_GEMM_A2_Q4K") && getenv("IE_GEMM_A2_Q4K")[0] == '0');
+  return on;
+}
 static void norm_launch(gpu_backend *b, void *A, void *w0, void *Bout, u32 n, float eps, void *Q, u32 xs, u32 ys, u32 qs,
             u32 T, int distinct) {
   void *args[] = {&A, &w0, &Bout, &n, &eps, &Q, &xs, &ys, &qs};
@@ -4911,6 +4943,11 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           static int gmin6 = -1;
           if (gmin6 < 0) gmin6 = getenv("IE_GEMM_MIN") ? atoi(getenv("IE_GEMM_MIN")) : 17;
           if ((int)T >= gmin6 && nb % 8u == 0u) { /* WMMA */
+            if (a2_on() && a2_q6k_on() && b->has_a5 && b->xh && !bias && (size_t)T * nb * 64u <= b->xh_bytes) {
+              a5_launch(b, w0, w1, A, B, R, rows, nb, T, xs, g->bufs[o->b].stride, o->res >= 0 ? g->bufs[o->res].stride : 0u,
+                        (u32)MAT_Q6K);
+              break;
+            }
             void *args[] = {&w0, &w1, &A, &B, &rows, &nb, &bias, &R, &T, &xs, &ys, &rs};
             launch(b, K_GEMM_Q6KR, ((rows + 127u) / 128u) * ((T + 63u) / 64u), args); /* GK_R x GK_T */
             break;
@@ -4946,6 +4983,12 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           static int gmin = -1;
           if (gmin < 0) gmin = getenv("IE_GEMM_MIN") ? atoi(getenv("IE_GEMM_MIN")) : 17;
           if ((int)T >= gmin && nb % 8u == 0u) { /* WMMA */
+            if (a2_on() && a2_q4k_on() && b->has_a5 && b->xh && !bias && gx_wmma(b, T, nb, (u32)MAT_Q4K) &&
+                (size_t)T * nb * 64u <= b->xh_bytes) {
+              a5_launch(b, w0, w1, A, B, R, rows, nb, T, xs, g->bufs[o->b].stride, o->res >= 0 ? g->bufs[o->res].stride : 0u,
+                        (u32)MAT_Q4K);
+              break;
+            }
             /* IE_GEMM_H=1: ie_gemm_q4k_h (fp16 activations, the weights dequantized to fp16). Off by default:
              * not faster than ie_gemm_q4kr (512 tokens: 34816 x 5120 1.982 vs 1.957 ms; 5120 x 17408 1.269 vs 1.006) */
             static int gh = -1;
@@ -5024,6 +5067,12 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           static int trmin = -1, gmin = -1;
           if (trmin < 0) trmin = getenv("IE_TR_MIN") ? atoi(getenv("IE_TR_MIN")) : 2;
           if (gmin < 0) gmin = getenv("IE_GEMM_MIN") ? atoi(getenv("IE_GEMM_MIN")) : 17;
+          if ((int)T >= gmin && a2_on() && a2_q8_on() && b->has_a5 && b->xh && !bias && nb % 2u == 0u &&
+              (size_t)T * nb * 64u <= b->xh_bytes) {
+            a5_launch(b, w0, w1, A, B, R, rows, nb, T, xs, g->bufs[o->b].stride, o->res >= 0 ? g->bufs[o->res].stride : 0u,
+                      (u32)MAT_Q8);
+            break;
+          }
           /* ie_gemm_q8r (weights straight into registers, 256 rows per
            * workgroup) when nb % 4 == 0; else ie_gemm_q8 (128 rows).
            * IE_GEMM=old: always ie_gemm_q8; IE_GEMM=h: the fp16 WMMA kernel. */
@@ -5314,15 +5363,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           void *args[] = {&w0, &w1, &A, &B, &rows, &nb, &nul, &nul, &T, &zero, &zero, &xs, &ys, &one, &kind, &R, &rs};
           if (gx_wmma(b, T, nb, kind) && !getenv("IE_GEMM_KX_NOD") && a2_on() && b->has_a5 && b->xh && (kind == (u32)MAT_Q5K || kind == (u32)MAT_IQ4XS) &&
               (size_t)T * nb * 64u <= b->xh_bytes) {
-            /* the panels of A once per run of GEMMs on the same Q8 rows (no other launch between) */
-            void *X = b->xh;
-            if (mk.rec || b->xh_src != A || b->xh_t != T || b->xh_nb != nb || b->xh_xs != xs || b->xh_n != launch_n) {
-              void *ca[] = {&A, &X, &nb, &T, &xs};
-              launch(b, K_Q8_F16N, (nb * T + 255u) / 256u, ca);
-            }
-            void *aa[] = {&w0, &w1, &X, &B, &rows, &nb, &nul, &nul, &T, &zero, &zero, &T, &ys, &one, &kind, &R, &rs};
-            launch_t(b, K_GEMM_A5, (rows + 63u) / 64u, (T + 255u) / 256u, aa);
-            b->xh_src = B == A ? NULL : A, b->xh_t = T, b->xh_nb = nb, b->xh_xs = xs, b->xh_n = launch_n;
+            a5_launch(b, w0, w1, A, B, R, rows, nb, T, xs, ys, rs, kind);
           } else if (gx_wmma(b, T, nb, kind) && !getenv("IE_GEMM_KX_NOD")) launch_t(b, K_GEMM_KX, (rows + 127u) / 128u, (T + 127u) / 128u, args);
           else {
             if (nb > 128u) {

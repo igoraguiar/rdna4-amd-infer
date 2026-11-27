@@ -2190,7 +2190,7 @@ KERNEL ie_q8_f16n(const G u8 *X, G u32 *xh, u32 nb, u32 nx, u32 xs) {
 #define A5_NX (A5_T / 32u) /* 16-byte activation chunks per thread per K step */
 static LDS u32 a5_w[A5_R * A5_S] __attribute__((aligned(16)));
 static LDS u32 a5_x[A5_T * A5_S] __attribute__((aligned(16)));
-typedef struct { u32x4 w; u32 h, dd; u16 s; } a5w;
+typedef struct { u32x4 w, w2; u32 h, h2, dd; u16 s; } a5w; /* w2: MAT_Q8's weights 16 .. 31; h2: MAT_Q6K's second high-bits word */
 static inline void a5_bar(void) {
   __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
   __builtin_amdgcn_s_barrier();
@@ -2198,17 +2198,32 @@ static inline void a5_bar(void) {
 }
 static inline __attribute__((always_inline)) void a5_fetchw(a5w *r, u32 s, const G u8 *wq, const G u32 *hw, const G u16 *sw, const G u32 *dd, const u32 kind) {
   const u32 b = 2u * s;
-  r->w = *(const G u32x4 *)(wq + b * 16u);
-  r->h = kind == 5u ? hw[b] : 0u;
+  r->w = *(const G u32x4 *)(wq + b * (kind == 2u ? 32u : 16u));
+  r->w2 = kind == 2u ? *(const G u32x4 *)(wq + b * 32u + 16u) : (u32x4){0u, 0u, 0u, 0u};
+  r->h = kind == 5u ? hw[b] : kind == 4u ? hw[2u * b] : 0u;
+  r->h2 = kind == 4u ? hw[2u * b + 1u] : 0u;
   r->s = sw[b];
-  r->dd = dd[b >> 3];
+  r->dd = kind == 4u ? (u32)((const G u16 *)dd)[b >> 3] : dd[b >> 3]; /* Q6_K: one f16 d per super-block */
 }
 /* word wi of the block: low nibbles = weights 4 wi .. + 3 (dwords 2 wi, + 1), high = 16 + 4 wi .. (dwords 8 + 2 wi, + 1) */
 static inline __attribute__((always_inline)) void a5_word(const a5w *r, const u32 kind, u32 wi, a5_h2 ds2, a5_h2 dm2, u32 *ow) {
   const u32 k64 = 0x64646464u;
   const u32 wd = wi == 0u ? r->w.x : wi == 1u ? r->w.y : wi == 2u ? r->w.z : r->w.w;
   u32 L = wd & 0x0F0F0F0Fu, H = (wd >> 4) & 0x0F0F0F0Fu;
-  if (kind == 5u) { /* bit 4 of byte e = bit (4 wi + e) of h (L), bit (16 + 4 wi + e) (H) */
+  if (kind == 2u) { /* Q8_0: weights 4 wi .. + 3 in word wi, 16 + 4 wi .. in word 4 + wi; int8 as unsigned (+128) */
+    const u32 wd2 = wi == 0u ? r->w2.x : wi == 1u ? r->w2.y : wi == 2u ? r->w2.z : r->w2.w;
+    L = wd ^ 0x80808080u, H = wd2 ^ 0x80808080u;
+#pragma unroll
+    for (u32 e = 0; e < 2u; e++) {
+      const u32 sel = e ? 0x04030402u : 0x04010400u;
+      const a5_h2 ql = a5_ash2(__builtin_amdgcn_perm(k64, L, sel)) - (a5_h2){(f16)1152.0f, (f16)1152.0f};
+      const a5_h2 qh = a5_ash2(__builtin_amdgcn_perm(k64, H, sel)) - (a5_h2){(f16)1152.0f, (f16)1152.0f};
+      ow[2u * wi + e] = a5_asu(ql * ds2);
+      ow[8u + 2u * wi + e] = a5_asu(qh * ds2);
+    }
+    return;
+  }
+  if (kind == 5u || kind == 3u) { /* bit 4 of byte e = bit (4 wi + e) of h (L), bit (16 + 4 wi + e) (H); Q4_K: h = 0 */
     const u32 xl = (wi == 0u ? r->h << 4 : r->h >> (4u * wi - 4u)) & 0xF0u, xh = (r->h >> (16u + 4u * wi - 4u)) & 0xF0u;
     L |= (xl * 0x00204081u) & 0x10101010u;
     H |= (xh * 0x00204081u) & 0x10101010u;
@@ -2219,6 +2234,17 @@ static inline __attribute__((always_inline)) void a5_word(const a5w *r, const u3
       const a5_h2 qh = a5_ash2(__builtin_amdgcn_perm(k64, H, sel)) - (a5_h2){(f16)1024.0f, (f16)1024.0f};
       ow[2u * wi + e] = a5_asu(__builtin_elementwise_fma(ql, ds2, dm2));
       ow[8u + 2u * wi + e] = a5_asu(__builtin_elementwise_fma(qh, ds2, dm2));
+    }
+  } else if (kind == 4u) { /* Q6_K: q = nibble | 2 high bits << 4 (weight 16 h + 4 wi + i: bits 8 i + 2 wi of word h), q - 32 */
+    L |= ((r->h >> (2u * wi)) & 0x03030303u) << 4;
+    H |= ((r->h2 >> (2u * wi)) & 0x03030303u) << 4;
+#pragma unroll
+    for (u32 e = 0; e < 2u; e++) {
+      const u32 sel = e ? 0x04030402u : 0x04010400u;
+      const a5_h2 ql = a5_ash2(__builtin_amdgcn_perm(k64, L, sel)) - (a5_h2){(f16)1056.0f, (f16)1056.0f};
+      const a5_h2 qh = a5_ash2(__builtin_amdgcn_perm(k64, H, sel)) - (a5_h2){(f16)1056.0f, (f16)1056.0f};
+      ow[2u * wi + e] = a5_asu(ql * ds2); /* half 0: d sc0 */
+      ow[8u + 2u * wi + e] = a5_asu(qh * dm2); /* half 1: d sc1 (dm2 carries it for Q6_K) */
     }
   } else { /* IQ4_XS: int8 table values, as unsigned (+128) */
     L = ie_iq4_map(L) ^ 0x80808080u, H = ie_iq4_map(H) ^ 0x80808080u;
@@ -2235,8 +2261,12 @@ static inline __attribute__((always_inline)) void a5_word(const a5w *r, const u3
 static inline __attribute__((always_inline)) void a5_dq(const a5w *r, const u32 kind, u32 *ow) {
   const a5_h2 dd2 = a5_ash2(r->dd);
   float dsf, dmf;
-  if (kind == 5u) dsf = (float)dd2[0] * (float)(r->s & 63u), dmf = (float)dd2[1] * (float)(r->s >> 8);
-  else dsf = (float)dd2[0] * (float)((int)(r->s & 63u) - 32), dmf = 0.0f;
+  if (kind == 5u || kind == 3u) dsf = (float)dd2[0] * (float)(r->s & 63u), dmf = (float)dd2[1] * (float)(r->s >> 8);
+  else if (kind == 2u) dsf = (float)__builtin_bit_cast(f16, r->s), dmf = 0.0f; /* Q8_0: the f16 block scale */
+  else if (kind == 4u) { /* Q6_K: the int8 scales of the two halves; dm2 = d sc1 (not negated) */
+    dsf = (float)dd2[0] * (float)(int)(signed char)(r->s & 255u);
+    dmf = -((float)dd2[0] * (float)(int)(signed char)(r->s >> 8));
+  } else dsf = (float)dd2[0] * (float)((int)(r->s & 63u) - 32), dmf = 0.0f;
   const f16 ds = (f16)dsf, dm = (f16)(-dmf);
   const a5_h2 ds2 = (a5_h2){ds, ds}, dm2 = (a5_h2){dm, dm};
 #pragma unroll
@@ -2276,10 +2306,12 @@ static inline __attribute__((always_inline)) void a5_body(const G u32 *qw, const
   for (u32 tbase = 0; tbase < T; tbase += A5_T) {
     const u32 c = t0 & 1u, sl = (t0 >> 1) % A5_R;
     const u32 sr = rbase + sl < rows ? rbase + sl : rows - 1u;
-    const G u8 *wq = (const G u8 *)qw + ((unsigned long)sr * nb + c) * 16u;
-    const G u32 *hw = qw + (unsigned long)rows * nb * 4u + (unsigned long)sr * nb + c;
+    const G u8 *wq = (const G u8 *)qw + ((unsigned long)sr * nb + c) * (kind == 2u ? 32u : 16u);
+    /* Q6_K: 2 high-bits words per block, one f16 d per super-block (ie_q6k_hw, ie_q6k_d) */
+    const G u32 *hw = qw + (unsigned long)rows * nb * 4u + (kind == 4u ? ((unsigned long)sr * nb + c) * 2u : (unsigned long)sr * nb + c);
     const G u16 *sw = qs + (unsigned long)sr * nb + c;
-    const G u32 *dd = (const G u32 *)((const G f16 *)qs + (unsigned long)rows * nb) + (unsigned long)sr * (nb >> 3);
+    const G u32 *dd = kind == 4u ? (const G u32 *)(qs + (unsigned long)rows * nb + (unsigned long)sr * (nb >> 3))
+                                 : (const G u32 *)((const G f16 *)qs + (unsigned long)rows * nb) + (unsigned long)sr * (nb >> 3);
     /* activations: chunk i = t0 + 256 v: token i / 8, 16-byte chunk i % 8 of its 128-byte K step */
     const G u32x4 *xp[A5_NX];
 #pragma unroll
@@ -2354,6 +2386,9 @@ KERNEL ie_gemm_a5(const G u32 *qw0, const G u16 *qs0, const G u32 *xh, G u8 *Y, 
   const G u32 *qw = qw0 + (unsigned long)e * qwn;
   const G u16 *qs = qs0 + (unsigned long)e * qsn;
   if (kind == 5u) a5_body(qw, qs, xh, nx, Y, rows, nb, list, offs, np, ys, xdiv, 5u, res, rs);
+  else if (kind == 3u) a5_body(qw, qs, xh, nx, Y, rows, nb, list, offs, np, ys, xdiv, 3u, res, rs); /* MAT_Q4K */  else if (kind == 4u) a5_body(qw, qs, xh, nx, Y, rows, nb, list, offs, np, ys, xdiv, 4u, res, rs); /* MAT_Q6K */
+  else if (kind == 2u) a5_body(qw, qs, xh, nx, Y, rows, nb, list, offs, np, ys, xdiv, 2u, res, rs); /* MAT_Q8 */
+
   else a5_body(qw, qs, xh, nx, Y, rows, nb, list, offs, np, ys, xdiv, 6u, res, rs);
 }
 #endif
