@@ -68,12 +68,14 @@ def tiny_checks():
             raise AssertionError(f"{name}: excessive logit error {row}")
         # Exercise real GEMM/FlashAttention and, on qwen35, chunked recurrent
         # state across a 129-token prompt. Compare greedy continuations to T=1.
+        # These comparisons are of the int8 prompt path (IE_GEMM_A2=0), whose chunks are meant to be bitwise
+        # equal to one-token runs; the fp16 A2 GEMMs (the default) are checked against it below with a tolerance.
         prompt = ",".join(str((i * 17 + 5) % 299) for i in range(129))
         outputs = []
         for chunk in (1, 8, 32, 128):
             text = run([BUILD / "ie-run", model, "--backend", "gpu", "--hsaco", BUILD / "ie_kernels.hsaco",
                         "--tokens", prompt, "--n", "8", "--ctx", "256", "--draft", "0",
-                        "--chunk", str(chunk)], f"{name}-chunk-{chunk}")
+                        "--chunk", str(chunk)], f"{name}-chunk-{chunk}", IE_GEMM_A2="0")
             outputs.append(next(line for line in text.splitlines() if line.startswith("ids:")))
         # The launcher's threshold: 2..16 tokens on the token-reuse kernels
         # (Q5_K: tr4 / tr8 / tr16). They are meant to be bitwise equal to
@@ -83,11 +85,25 @@ def tiny_checks():
                 text = run([BUILD / "ie-run", model, "--backend", "gpu", "--hsaco", BUILD / "ie_kernels.hsaco",
                             "--tokens", prompt, "--n", "8", "--ctx", "256", "--draft", "0",
                             "--chunk", str(chunk)], f"{name}-chunk-{chunk}-min17-tr{tr}",
-                           IE_GEMM_MIN="17", IE_Q5K_TR=tr)
+                           IE_GEMM_MIN="17", IE_Q5K_TR=tr, IE_GEMM_A2="0")
                 outputs.append(next(line for line in text.splitlines() if line.startswith("ids:")))
         row["prefill_chunks_match"] = len(set(outputs)) == 1
         if not row["prefill_chunks_match"]:
             raise AssertionError(f"{name}: chunked prefill tokens differ; see {BUILD}")
+        # A2 (fp16 prompt GEMMs, the default) against the int8 path over the 129-token prompt in chunks of 128
+        # (--ppl: chunked prefill; --dump-logits runs one token at a time). Not bitwise: KLD within a tolerance.
+        ref = BUILD / f"{name}-a2-ref.kld"
+        run([BUILD / "ie-run", model, "--backend", "gpu", "--hsaco", BUILD / "ie_kernels.hsaco", "--tokens", prompt,
+             "--ctx", "256", "--draft", "0", "--chunk", "128", "--ppl", "--kld-save", ref], f"{name}-a2-0",
+            IE_GEMM_MIN="17", IE_GEMM_A2="0")
+        text = run([BUILD / "ie-run", model, "--backend", "gpu", "--hsaco", BUILD / "ie_kernels.hsaco", "--tokens", prompt,
+                    "--ctx", "256", "--draft", "0", "--chunk", "128", "--ppl", "--kld", ref], f"{name}-a2-1",
+                   IE_GEMM_MIN="17", IE_GEMM_A2="1")
+        kl = next(line for line in text.splitlines() if line.startswith("kld:"))
+        row["a2_kld_mean"] = float(kl.split("mean ")[1].split(",")[0])
+        row["a2_kld_max"] = float(kl.split("max ")[1].split(",")[0])
+        if row["a2_kld_mean"] > 1e-3 or row["a2_kld_max"] > 2e-2:
+            raise AssertionError(f"{name}: A2 logits too far from the int8 path {row}")
         results.append(row)
         print(json.dumps(row), flush=True)
     return results
