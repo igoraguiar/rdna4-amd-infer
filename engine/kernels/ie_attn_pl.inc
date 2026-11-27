@@ -32,7 +32,11 @@
 #define PL_KS 256u  /* halves per K row in LDS (XOR-swizzled: 16 KiB total across 2 buffers) */
 #define PL_VS PL_NB /* halves per V^T row in LDS (XOR-swizzled: 16 KiB total across 2 buffers; 32 KiB total = 4 WGs/WGP) */
 #define PL_D 3u /* blocks in flight per producer thread (3 * 37 = 111 VGPRs -> 0 spills at 8 waves/SIMD = 4 WGs/WGP) */
-#ifdef IE_KV_Q8
+/* PL_QU: unroll of the S = K Q^T loop over the 16 d-steps (1 measured 12% faster than 2 at 8k tokens) */
+#ifndef PL_QU
+#define PL_QU 1
+#endif
+#if defined(IE_KV_Q8) || defined(PL_W8)
 #define PL_ATTR __attribute__((amdgpu_waves_per_eu(8, 8)))
 #else
 #define PL_ATTR
@@ -374,7 +378,7 @@ PL_ATTR KERNEL ie_attn_pl(const G float *q, const G kvt *kc, const G kvt *vc, G 
     v8f sa = zero, sb = zero; /* independent WMMA accumulation chains */
     if (q16) {
       const G f16 *q16r = (const G f16 *)qbase;
-#pragma clang loop unroll_count(2)
+#pragma clang loop unroll_count(PL_QU)
       for (u32 ks = 0; ks < 16u; ks += 2u) {
         const pl_frag q0 = pl_qfrag16(q16r + 16u * ks, hl);
         const pl_frag q1 = pl_qfrag16(q16r + 16u * (ks + 1u), hl);
@@ -383,7 +387,7 @@ PL_ATTR KERNEL ie_attn_pl(const G float *q, const G kvt *kc, const G kvt *vc, G 
       }
     } else {
       const G float *qr = (const G float *)qbase;
-#pragma clang loop unroll_count(2)
+#pragma clang loop unroll_count(PL_QU)
       for (u32 ks = 0; ks < 16u; ks += 2u) {
         const pl_frag q0 = pl_qfrag(qr + 16u * ks, qscale, hl);
         const pl_frag q1 = pl_qfrag(qr + 16u * (ks + 1u), qscale, hl);
