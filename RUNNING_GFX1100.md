@@ -24,7 +24,7 @@ hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_XL.gguf
 ## 2. Build
 
 ```bash
-make -C engine -j2 gfx1100        # build-gfx1100/ie-run, ie-serve, ie_kernels.hsaco
+make -C engine -j2 gfx1100        # build-gfx1100/ie-run, ie-serve, ie_kernels.hsaco, ie_mk.hsaco, ie_mk_mtp.hsaco
 make -C engine gfx1100-q8         # optional: build-gfx1100/ie_kernels_q8.hsaco (Q8_0 KV cache)
 make -C engine gfx1100-q4         # optional: build-gfx1100/ie_kernels_q4.hsaco (4-bit KV cache, use with IE_KV_ROT=1)
 make -C engine gfx1100-q5         # optional: build-gfx1100/ie_kernels_q5.hsaco (Q5_1 KV cache, use with IE_KV_ROT=1)
@@ -86,7 +86,8 @@ cd engine
 | `IE_Q5K_NATIVE` | `1` | Keeps Q5_K weights native. With `0` (the engine default for qwen35), Q5_K is requantized to Q8_0 at load. | Keep `1`. With `0`, weights take 21.6 GB instead of 17.0 GB: decode drops to 33.5 tok/s (from 39.5) and only ~128 MB of VRAM stays free, so even a 2K-token `--ppl` run runs out of memory. It also adds requantization error. Prefill with the int8 path is a little faster (1,256 vs 1,184 tok/s), but A2 with native Q5_K beats both (1,457). |
 | `IE_EMBED_HOST` | `0` | Keeps the token embedding table in VRAM. | `1` frees VRAM but makes embedding a host round trip. |
 | `IE_GEMM_MIN` | `17` | Below 17 tokens (MTP verify, short tails), use the token-reuse GEMV kernels instead of 64-token WMMA tiles. | Keep. Lower values waste a whole tile (T=2: 177 vs 29 ms). |
-| `IE_SALUKI_KERNELS`, `IE_INKLING_KERNELS`, `IE_MK` | `0` | Turns off the RDNA4-only modules and persistent megakernels. | Keep `0`: they target gfx12. |
+| `IE_SALUKI_KERNELS`, `IE_INKLING_KERNELS` | `0` | Turns off the RDNA4-only Saluki and Inkling modules. | Keep `0`: they target gfx12. |
+| `IE_MK` | `0` | Persistent megakernel (`build-gfx1100/ie_mk.hsaco` for 1-token decode, `build-gfx1100/ie_mk_mtp.hsaco` for `T=2..IE_MK_TMAX` speculative verify). | Set `IE_MK=1` to enable on gfx1100 (added 2026-11-28). Bitwise identical to `IE_MK=0`, works with all KV cache formats (`fp16`, `IE_KV_Q8=1`, `IE_KV_Q4=1`, `IE_KV_Q5=1`, `IE_KV_ROT=1`) and `IE_KV_GROW=1`, and cuts `T=1..4` step latency by `0.1-0.8 ms`. See 4.2. |
 | `IE_GDN_SPLIT` | `2` | Runs the Gated DeltaNet sequence kernel on 2 workgroups per value head. | Keep. Bit-identical, about 5 ms faster per 512-token chunk. |
 | `ROCM_PATH` | detected | Adds `$ROCM_PATH/lib` to `LD_LIBRARY_PATH`. | Only for a non-standard ROCm location. |
 | `MODEL_GGUF` | — | Model path when none is given. | — |
@@ -112,6 +113,13 @@ cd engine
 | `IE_TS2_MIN=N`, `IE_IQ4_TR8_MIN=N` (env) | 5, 4 | Debug: the fewest verify tokens for the Q6_K/Q4_K `_ts2` kernels and the IQ4_XS `_tr8` kernel (fewer tokens use `_tr8` / `_tr`). The defaults were measured on this model with `IE_VERIFY_BENCH=1`. | Every choice gives bitwise the same results. |
 | `IE_SWIGLU1=0`, `IE_MULTI1=0` (env) | on | Debug: one-token gate + up + SwiGLU, and one-token GEMVs of one input (q/k/v, GDN in_proj + beta/alpha), back to separate launches. | The fused launches are bitwise the same and 0.5 ms/token faster. |
 | `IE_NORM_FUSE=1` (env) | off | Folds each RMSNorm into the last workgroup of the GEMV before it (129 fewer launches per token). | Slower on this card: 25.45 vs 24.87 ms/token. |
+| `IE_MK=1` (env) | off (`0`) | **Persistent megakernel on gfx1100 (added 2026-11-28):** replaces ~600 per-step HIP kernel launches with `build-gfx1100/ie_mk.hsaco` (1-token decode, 128 WGs, 192 VGPRs) and `build-gfx1100/ie_mk_mtp.hsaco` (`T=2..IE_MK_TMAX` speculative verify, 96 WGs = 1 WG/CU across all 96 CUs, 224 VGPRs). Both modules fuse lazy GDN state replay, register sliding-window Conv1D and `v_readlane_b32` state sweeps into `ie_gdn1`. Supports `IE_KV_GROW=1` and all quantized/rotated KV modules (`IE_KV_Q8=1`, `IE_KV_Q4=1`, `IE_KV_Q5=1`, `IE_KV_ROT=1`) by flushing piecewise around external attention/KV kernels (`ie_attn_long_fd`, `ie_qkn_rope_kv_rot`). **100% bitwise-identical logits** (`max_diff = 0.000e+00`) and byte-identical greedy output vs `IE_MK=0`. Cuts `T=1` decode by ~0.5-0.8 ms/token (`24.94 -> 23.96-24.41 ms/token`, `40.1 -> 41.0-41.7 tok/s`) and `T=2..4` verify by `0.10-0.35 ms/step`. | Allocates ~60 MB of VRAM for the 4-slot command ring (`mk_cmd`, `mk_bar`, `mk_done`). |
+| `IE_MK_TMAX=N` (env) | 4 | Maximum verify batch size `T` routed through `ie_mk_mtp.hsaco` when `IE_MK=1`. At `T <= 4` (`ie_gemv_q5kq8_tr4`), the persistent megakernel beats individual stream launches; at `T >= 5` (e.g. when 4-5 drafts pass `--draft-pmin` or on prompt-lookup steps `T=9..16`), `gpu_verify` automatically dispatches direct stream launches (`ie_gdn1p` + `ie_gemv_q6kq8_ts2` + `ie_gemv_q5kq8_tr8/tr16`). | Raising `IE_MK_TMAX` above 4 (up to 16) works and remains bitwise identical, but `T >= 5` runs faster on the `_tr8`/`_tr16`/`_ts2` stream kernels than on `ie_mk_mtp.hsaco`'s 4-row `_tr4` GEMV loop. |
+| `IE_MK_MTP=0\|1\|2\|3` (env) | 3 | Controls where `IE_MK=1` is used during speculative decoding: `3` = verify steps (`T=2..IE_MK_TMAX`) + `T=1` decode; `1` = verify steps + MTP draft steps + `T=1` decode; `2` = MTP draft steps + `T=1` decode; `0` = `T=1` decode only (`gpu_verify` and MTP drafts use stream launches). | Keep `3` (default). |
+| `IE_MK_NP=N`, `IE_MK_NP_MTP=N` (env) | 128, 96 | Persistent workgroup count for `ie_mk.hsaco` (decode) and `ie_mk_mtp.hsaco` (verify). At startup `gpu_open` probes co-residency (`128 -> 96 -> 64 -> 32`) via `hipModuleOccupancyMaxActiveBlocksPerMultiprocessor` so `ie_mk_mtp.hsaco` (224 VGPRs, 29.8 KiB LDS) automatically lands on 96 WGs (1 WG/CU across all 96 CUs on RX 7900 XTX). | Setting a count above co-residency capacity will hang at the device grid barrier. Leave at the auto-probed defaults unless testing smaller grids (`64`, `32`). |
+| `IE_MK_PF=MB` (env) | 16 | Weight prefetch budget in MiB issued via `s_prefetch_data` during megakernel grid barriers after non-GEMV phases (`0` disables prefetch). | Keep `16`. |
+| `IE_MK_JOIN=0\|1`, `IE_MK_FREE=0\|1` (env) | 1, 1 | Debug: `IE_MK_JOIN=1` joins adjacent megakernel phases that need no device grid barrier between them (reducing ~600 phases to ~233 barriers per token); `IE_MK_FREE=1` lets wave 0 spin on the atomic grid barrier while compute waves skip redundant `s_barrier` calls. | Only set `0` to debug phase synchronization. |
+| `IE_MK_SKIP=k1,k2,...`, `IE_MK_PROF=1` (env) | off | Debug / profiling for `IE_MK=1`: `IE_MK_SKIP` comma-separated kernel suffixes (e.g. `IE_MK_SKIP=gdn1,rmsnorm_mt`) forces those kernels to flush and run as external HIP launches; `IE_MK_PROF=1` accumulates per-kernel 100 MHz `s_memrealtime` ticks across megakernel phases and prints a breakdown on exit. | `IE_MK_PROF=1` adds minor per-phase clock read overhead. |
 
 ### 4.3 Server options (`ie-serve`)
 
@@ -148,7 +156,10 @@ IE_GEMM_A2=0 ./build-gfx1100/ie-run $M --backend gpu --hsaco build-gfx1100/ie_ke
 | Goal | Command |
 |---|---|
 | Default (fp16 prompt GEMMs, MTP drafts `--draft 5`) | `sh engine/serve-gfx1100.sh` |
+| Persistent megakernel + MTP drafts (`IE_MK=1`, lowest `T=1..4` latency) | `IE_MK=1 sh engine/serve-gfx1100.sh` |
+| Persistent megakernel + rotated Q5_1 KV cache (`~2.7x` KV capacity) | `IE_MK=1 IE_KV_Q5=1 IE_KV_ROT=1 sh engine/serve-gfx1100.sh` |
 | Plain decoding (no MTP head, ~190 MB less VRAM) | `sh engine/serve-gfx1100.sh --draft 0` |
+| Plain decoding with persistent megakernel (`+1-1.6 tok/s` at `T=1`) | `IE_MK=1 sh engine/serve-gfx1100.sh --draft 0` |
 | Exact int8 prompt path (the earlier validated profile) | `IE_GEMM_A2=0 sh engine/serve-gfx1100.sh --draft 0` |
 | Long context | `sh engine/serve-gfx1100.sh --ctx 65536` |
 | Long context with VRAM to spare | `... --ctx 65536 --hsaco $PWD/engine/build-gfx1100/ie_kernels_q8.hsaco` |
@@ -219,11 +230,51 @@ each other: 1,457 -> 1,540 tok/s.
 The prompt is synthetic (random tokens), so the distributions are nearly flat. These numbers compare
 arithmetic paths with each other. They do not measure answer quality.
 
+### 2026-11-28: `ie_gdn1p` RDNA3 optimizations and persistent megakernel (`IE_MK=1`)
+
+Two updates landed on 2026-11-28 for `gfx1100`:
+
+1. **`ie_gdn1p` / `ie_gdn1` multi-token Gated DeltaNet optimization (`765957b`):**
+   - Overlapped `S_slot_own` (`4 x float4` per thread) global loads with the lazy speculative state copy (`ie_gdn_lazy_step`) so the ~500-cycle VRAM load latency is hidden behind the register copy.
+   - Replaced redundant per-token global `conv_state` / `x_in` re-reads in Phase 1 with a 4-tap register sliding window (`c0, c1, c2, c3`), cutting Phase 1 global loads across `T` tokens by `3.3x`.
+   - Replaced 32-way strided LDS column accesses (`lds_k`, `lds_v`, `lds_q`, `lds_out`) and the `lds_kk[16][160]` L2-norm scratch array with coalesced `lds_vec[4][128]` staging and wave32 `v_readlane_b32` scalar broadcasts across the two state sweeps (`s00..s03`, `s10..s13`), dropping LDS from `39,552 B` to `29,312 B` (4 WGs/WGP fit) and `ie_gdn1p` register usage from 253 to 220 VGPRs.
+   - In standalone 48-layer cold-cache microbenchmarks (`build-gfx1100/bench_gdn1p`, 48x 16 MB state slots = 768 MB cycled), 48-layer `ie_gdn1p` time dropped by **6.5% at `T=2`** (`2.201 -> 2.057 ms`), **13.5% at `T=4`** (`2.573 -> 2.227 ms`), **17.4% at `T=6`** (`2.976 -> 2.459 ms`), and **21.0% at `T=8`** (`3.400 -> 2.687 ms`).
+
+2. **Persistent megakernel port (`ie_mk.hsaco` and `ie_mk_mtp.hsaco`, `a620604`):**
+   - Compiled `ie_mk.c` for `gfx1100` (`wave32`, hardware `s_barrier` + `atomic_work_item_fence` across 96 CUs), adding `ie_rmsnorm_mt`, `ie_rmsnorm_f`, `ie_attn_unrot`, `ie_gemv_q5kq8*`, `ie_gemv_iq4xsq8*`, `ie_gemv_q8q8_ts`, `ie_gemv_q8q8_t`, `ie_embed_q8_batch`, and fused lazy-replay `ie_gdn1` to `MK_DECODE` and `MK_MTP`.
+   - Enabled piecewise megakernel flushing around external KV/attention kernels so `IE_MK=1` works with `IE_KV_Q5=1`, `IE_KV_Q8=1`, `IE_KV_Q4=1`, `IE_KV_ROT=1`, `IE_KV_GROW=1`, and `ie_attn_long_fd` while producing **100% bitwise-identical logits** (`max_diff = 0.000e+00`) to `IE_MK=0`.
+
+Measured on `Kvark-Sparkle-1.0-27B-Q5_K_M.gguf` (`IE_Q5K_NATIVE=1 IE_KV_Q5=1 IE_KV_ROT=1 IE_EMBED_HOST=0 IE_GEMM_MIN=17 IE_GDN_SPLIT=2`):
+
+#### `IE_VERIFY_BENCH=1` (`ms/step` across 20 iterations, 64-token context)
+
+| Batch size `T` | Before `765957b` (`IE_MK=0`) | After `765957b` (`IE_MK=0`) | With `IE_MK=1` (`IE_MK_TMAX=4`) | Total delta vs baseline | Active path under `IE_MK=1` |
+|---:|---:|---:|---:|---:|---|
+| `T=1` | 24.94 ms (40.1 tok/s) | 24.83 ms (40.3 tok/s) | **24.41 ms (41.0 tok/s)** | **−0.53 ms (+2.2%)** | `ie_mk.hsaco` (128 WGs) |
+| `T=2` | 29.75 ms (67.2 tok/s) | 29.38 ms (68.1 tok/s) | **29.04 ms (68.9 tok/s)** | **−0.71 ms (+2.4%)** | `ie_mk_mtp.hsaco` (96 WGs) |
+| `T=3` | 30.89 ms (97.1 tok/s) | 30.28 ms (99.1 tok/s) | **30.08 ms (99.7 tok/s)** | **−0.81 ms (+2.7%)** | `ie_mk_mtp.hsaco` (96 WGs) |
+| `T=4` | 32.02 ms (124.9 tok/s) | 31.32 ms (127.7 tok/s) | **31.22 ms (128.1 tok/s)** | **−0.80 ms (+2.6%)** | `ie_mk_mtp.hsaco` (96 WGs) |
+| `T=5` | 31.97 ms (156.4 tok/s) | 31.30 ms (159.7 tok/s) | **31.27 ms (159.9 tok/s)** | **−0.70 ms (+2.2%)** | stream (`ie_gdn1p` + `_ts2` + `_tr8`) |
+| `T=6` | 32.78 ms (183.0 tok/s) | 31.97 ms (187.7 tok/s) | **31.94 ms (187.9 tok/s)** | **−0.84 ms (+2.6%)** | stream (`ie_gdn1p` + `_ts2` + `_tr8`) |
+| `T=7` | 33.78 ms (207.2 tok/s) | 32.91 ms (212.7 tok/s) | **32.92 ms (212.6 tok/s)** | **−0.86 ms (+2.6%)** | stream (`ie_gdn1p` + `_ts2` + `_tr8`) |
+| `T=8` | 34.81 ms (229.8 tok/s) | 33.93 ms (235.8 tok/s) | **33.91 ms (235.9 tok/s)** | **−0.90 ms (+2.7%)** | stream (`ie_gdn1p` + `_ts2` + `_tr8`) |
+| `T=16` | 48.03 ms (333.1 tok/s) | 46.84 ms (341.6 tok/s) | **46.88 ms (341.3 tok/s)** | **−1.15 ms (+2.5%)** | stream (`ie_gdn1p` + `_ts2` + `_tr16`) |
+
+#### End-to-end `ie-run` and `ie-serve` (`IE_MK=0` vs `IE_MK=1`, greedy, 100% byte-identical outputs)
+
+| Workload | `IE_MK=0` (after `765957b`) | `IE_MK=1` (after `a620604`) | Output agreement |
+|---|---:|---:|---|
+| `ie-run --n 128 --draft 0` (mean of 3 prompts) | 40.3 tok/s (24.81 ms/tok) | **41.5 tok/s (24.08 ms/tok, +3.0%)** | 3/3 byte-identical |
+| `ie-run --n 128 --draft 3 --draft-pmin 0.45` (mean of 3 prompts) | 73.8 tok/s | **74.5 tok/s (+0.9%)** | 3/3 byte-identical (`mtp_steps=167`, `acc=381/501`) |
+| `ie-run --n 128 --draft 5 --draft-pmin 0.45` (mean of 3 prompts) | 71.2 tok/s | **71.8 tok/s (+0.8%)** | 3/3 byte-identical (`mtp_steps=170`, `acc=385/554`) |
+| `ie-serve --draft 5 --draft-pmin 0.45` (mean of 4x 256-tok chat prompts: Python, C, SQL, prose) | 89.2 tok/s (73.4-109.1) | **89.7 tok/s (73.8-109.3)** | 4/4 byte-identical (1,024 tokens) |
+
 ## 7. Validation
 
 ```bash
 make -C engine -j2 gfx1100-check                                         # WMMA bridges + CPU/GPU logits on tiny models
 python3 engine/tools/check_gfx1100.py --model /path/to/MODEL.gguf        # + a temporary server smoke test
+IE_MK=1 IE_MK_TMAX=16 python3 engine/tools/check_gfx1100.py             # + megakernel (ie_mk.hsaco + ie_mk_mtp.hsaco) verification
 python3 engine/tools/check_gfx1100.py --benchmark --model /path/to/MODEL.gguf   # + sustained decode, long prefill, prefix cache
 ```
 
