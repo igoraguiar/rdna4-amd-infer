@@ -75,6 +75,7 @@ def load_sources(paths):
 
 text = load_sources(src)
 sizes4 = {"u32", "int", "float", "unsigned"}
+sizes8 = {"unsigned long", "uint64_t"}
 
 
 def params(name):
@@ -88,7 +89,7 @@ def params(name):
         p = " ".join(p.split())
         pm = re.match(r"(.*?)([A-Za-z_][A-Za-z0-9_]*)$", p)
         ty, nm = pm.group(1).strip(), pm.group(2)
-        if "*" in ty:
+        if "*" in ty or ty.replace("const ", "") in sizes8:
             sz = 8
         elif ty.replace("const ", "") in sizes4:
             sz = 4

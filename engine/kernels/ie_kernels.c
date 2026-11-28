@@ -427,11 +427,7 @@ static inline void rmsnorm_wg(const G float *x, const G float *w, G float *y, u3
   for (u32 b = tid() >> 5; b < nb; b += 8u) {
     const u32 i = b * 32u + lane();
     const float v = x[i] * s * w[i];
-#ifdef IE_MEGA
-    y[i] = v;
-#else
     if (y) y[i] = v;
-#endif
     if (q) quant_wave(v, b, q, nb);
   }
 }
@@ -457,11 +453,7 @@ KERNEL ie_rmsnorm(const G float *x, const G float *w, G float *y, u32 n, float e
   if (b < nb) { /* whole waves */
     const u32 i = b * 32u + lane();
     const float v = x[i] * s * w[i];
-#ifdef IE_MEGA
-    y[i] = v;
-#else
     if (y) y[i] = v;
-#endif
     if (q) quant_wave(v, b, q, nb);
   }
 }
@@ -499,11 +491,7 @@ KERNEL ie_rmsnorm_f(const G float *x, const G float *w, G float *y, u32 n, float
   const float s = 1.0f / __builtin_sqrtf(ss / (float)n + eps);
   if (b < nb) { /* whole waves */
     const float v = xi * s * wi;
-#ifdef IE_MEGA
-    y[i] = v;
-#else
     if (y) y[i] = v;
-#endif
     if (q) quant_wave(v, b, q, nb);
   }
 }
@@ -895,7 +883,7 @@ KERNEL_HEAVY ie_gemv_q4kq8_ts2(const G u32 *qw, const G u16 *qs, const G u8 *xq,
 }
 KERNEL_HEAVY ie_gemv_q4kq8_tr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
                         const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
-#ifdef MKS_INKLING_VER
+#if defined(MKS_INKLING_VER) || defined(MKS_MTP)
   for (u32 T_rem_ = T; T_rem_ > 0u; ) {
     T = T_rem_ < 8u ? T_rem_ : 8u;
     {
@@ -984,6 +972,11 @@ KERNEL ie_gemv_q6kq8(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *
 /* MAT_Q6K for T <= QT tokens, QR rows per wave (as the Q4K _tr kernels):
  * per (row, token) the arithmetic and order of ie_gemv_q6kq8 (bitwise
  * equal). The q - 32 bytes of a row are common to the tokens: computed once. */
+#ifdef IE_MEGA
+#define Q6K_TB 4u
+#else
+#define Q6K_TB 8u
+#endif
 #define Q6K_TR_BODY(QR, QT) \
   _Pragma("clang fp contract(off)") \
   const u32 r0 = (wgid() * 8u + (tid() >> 5)) * QR, l = lane(); \
@@ -1009,17 +1002,17 @@ KERNEL ie_gemv_q6kq8(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *
     } \
     /* in batches of up to 8 tokens: the activation loads first (token min(j, T - 1): no branch, all in flight), \
      * then the sums in token order with a uniform select (one basic block) */ \
-    _Pragma("unroll") for (u32 j0 = 0; j0 < QT; j0 += 8u) { \
+    _Pragma("unroll") for (u32 j0 = 0; j0 < QT; j0 += Q6K_TB) { \
       if (j0 < T) { \
-        u32x4 a0_[8], a1_[8]; \
-        float da_[8]; \
-        _Pragma("unroll") for (u32 jj = 0; jj < (QT < 8u ? QT : 8u); jj++) { \
+        u32x4 a0_[Q6K_TB], a1_[Q6K_TB]; \
+        float da_[Q6K_TB]; \
+        _Pragma("unroll") for (u32 jj = 0; jj < (QT < Q6K_TB ? QT : Q6K_TB); jj++) { \
           const G u8 *xj = xq + (j0 + jj < T ? j0 + jj : T - 1u) * xs; \
           const G u32 *aw = (const G u32 *)xj; \
           a0_[jj] = *(const G u32x4 *)(aw + b * 8u), a1_[jj] = *(const G u32x4 *)(aw + b * 8u + 4u); \
           da_[jj] = ((const G float *)(xj + 32u * nb))[b]; \
         } \
-        _Pragma("unroll") for (u32 jj = 0; jj < (QT < 8u ? QT : 8u); jj++) { \
+        _Pragma("unroll") for (u32 jj = 0; jj < (QT < Q6K_TB ? QT : Q6K_TB); jj++) { \
           const u32 j = j0 + jj; \
           const u32 av[8] = {a0_[jj].x, a0_[jj].y, a0_[jj].z, a0_[jj].w, a1_[jj].x, a1_[jj].y, a1_[jj].z, a1_[jj].w}; \
           const Mem am = {av}; \
@@ -1045,7 +1038,7 @@ KERNEL ie_gemv_q6kq8(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *
   }
 KERNEL_HEAVY ie_gemv_q6kq8_tr(const G u32 *qw, const G u16 *qs, const G u8 *xq, G float *y, u32 rows, u32 nb,
                         const G float *bias, const G float *res, u32 T, u32 xs, u32 ys, u32 rs) {
-#ifdef MKS_INKLING_VER
+#if defined(MKS_INKLING_VER) || defined(MKS_MTP)
   for (u32 T_rem_ = T; T_rem_ > 0u; ) {
     T = T_rem_ < 8u ? T_rem_ : 8u;
     {
@@ -1196,6 +1189,7 @@ KERNEL ie_gemv_q8q8_t(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float 
   const u32 r = ie_gemv_row(wgid(), tid() >> 5), l = lane();
   if (r >= rows) return;
   float acc[GEMV_T];
+#pragma unroll
   for (u32 j = 0; j < GEMV_T; j++) acc[j] = 0.0f;
   for (u32 t = 0; ie_lane_blk(l, t) < nb; t += GEMV_U) {
     u32x4 w0[GEMV_U], w1[GEMV_U];
@@ -1211,6 +1205,7 @@ KERNEL ie_gemv_q8q8_t(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float 
       w1[k] = *(const G u32x4 *)(wp + 4u);
       sw[k] = (float)qs[ie_q8_dst_scale(r, b, nb)];
     }
+#pragma unroll
     for (u32 j = 0; j < GEMV_T; j++) {
       if (j >= T) break; /* uniform */
       const G u8 *xj = xq + j * xs;
@@ -1232,6 +1227,7 @@ KERNEL ie_gemv_q8q8_t(const G u32 *qw, const G f16 *qs, const G u8 *xq, G float 
       }
     }
   }
+#pragma unroll
   for (u32 j = 0; j < GEMV_T; j++) {
     if (j >= T) break;
     const float a = wave_tree_f(acc[j]);
@@ -1317,7 +1313,7 @@ KERNEL_HEAVY ie_gemv_q8q8_tr(const G u32 *qw, const G f16 *qs, const G u8 *xq, G
 #pragma clang fp contract(off) /* no fused multiply-add: the same rounding as ie_gemv_q8q8 */
   const u32 r0 = (wgid() * 8u + (tid() >> 5)) * GEMV_R, l = lane();
   if (r0 >= rows) return;
-#ifdef MKS_INKLING_VER
+#if defined(MKS_INKLING_VER) || defined(MKS_MTP)
 #define Q8TR_CT 8u
   for (u32 T_rem_ = T; T_rem_ > 0u; ) {
     T = T_rem_ < Q8TR_CT ? T_rem_ : Q8TR_CT;
@@ -1376,7 +1372,7 @@ KERNEL_HEAVY ie_gemv_q8q8_tr(const G u32 *qw, const G f16 *qs, const G u8 *xq, G
       }
     }
   }
-#ifdef MKS_INKLING_VER
+#if defined(MKS_INKLING_VER) || defined(MKS_MTP)
     if (T_rem_ <= Q8TR_CT) break;
     T_rem_ -= Q8TR_CT;
     xq += (unsigned long)Q8TR_CT * xs;
@@ -2188,7 +2184,7 @@ KERNEL ie_gemm_kx(const G u32 *qw0, const G u16 *qs0, const G u8 *X, G u8 *Y, u3
   }
 }
 
-#if defined(__gfx1100__) /* A2: fp16-in-LDS WMMA GEMM for Q5_K / IQ4_XS prompt chunks (src/hip.c IE_GEMM_A2=1) */
+#if defined(__gfx1100__) && !defined(IE_MEGA) /* A2: fp16-in-LDS WMMA GEMM for Q5_K / IQ4_XS prompt chunks (src/hip.c IE_GEMM_A2=1) */
 /* ie_q8_f16n: the Q8 activations of a chunk (row: nb x 32 int8, then nb float d) as fp16 q d in K panels of 64:
  * xh[(b / 2) nx 64 + row 64 + 32 (b & 1) + k] (halves; k < 32 the natural order of block b). One thread per (row, block),
  * grid x = ceil(nb nx / 256). */
@@ -3371,10 +3367,8 @@ KERNEL ie_copy_list(const G unsigned long *list, u32 n) {
 /* cl > 0 (ricursive): the gate is clamped above, up on both sides */
 KERNEL ie_swiglu(G float *a, const G float *b, u32 n, G u8 *q, u32 as, u32 qs, float cl) {
   a = TOK(a, as), b = TOKC(b, as), q = TOK(q, qs);
-#ifndef IE_MEGA
   const int skip_f32 = (n >> 31) != 0u;
   n &= 0x7FFFFFFFu;
-#endif
   const u32 i = wgid() * NT + tid();
 #ifdef IE_DBG_SKIP_SWIGLU
   return; /* debug: time a verify without this kernel's work (wrong outputs) */
@@ -3387,11 +3381,7 @@ KERNEL ie_swiglu(G float *a, const G float *b, u32 n, G u8 *q, u32 as, u32 qs, f
     else if (u < -cl) u = -cl;
   }
   const float v = g / (1.0f + __builtin_expf(-g)) * u;
-#ifdef IE_MEGA
-  a[i] = v;
-#else
   if (!skip_f32 || !q) a[i] = v;
-#endif
   if (q) quant_wave(v, i >> 5, q, n >> 5);
 }
 
@@ -4945,29 +4935,66 @@ static LDS float gd1_v[128], gd1_p[2][128];
 #ifndef GDN_WRSPLIT
 #define GDN_WRSPLIT 1
 #endif
-#define GDN_SWEEP_UPD(K, Q, WR)                                                                                               \
-  for (u32 ii = 0; ii < 64u; ii++) {                                                                                      \
-    st[ii] += K[half * 64u + ii] * delta;                                                                                 \
-    if (WR) Sw[ii * 128u] = st[ii];                                                                                       \
-    po += st[ii] * Q[half * 64u + ii];                                                                                    \
-  }
+#include "ie_gdn_lazy.inc"
+#define GDN_SWEEP_UPD(QL0, QL1, WR)                                                                                           \
+  do {                                                                                                                        \
+    for (u32 ii = 0; ii < 32u; ii++) {                                                                                        \
+      st[ii] += gdn_bcast_lane(kl0, ii) * delta;                                                                              \
+      if (WR) Sw[ii * 128u] = st[ii];                                                                                         \
+      po += st[ii] * gdn_bcast_lane(QL0, ii);                                                                                 \
+    }                                                                                                                         \
+    for (u32 ii = 0; ii < 32u; ii++) {                                                                                        \
+      st[32u + ii] += gdn_bcast_lane(kl1, ii) * delta;                                                                        \
+      if (WR) Sw[(32u + ii) * 128u] = st[32u + ii];                                                                           \
+      po += st[32u + ii] * gdn_bcast_lane(QL1, ii);                                                                           \
+    }                                                                                                                         \
+  } while (0)
 /* Inside the token loop the threads share only LDS, so its barriers are LDS barriers (lbarrier: no wait for the
  * global stores of the records and outputs). */
 KERNEL ie_gdn1(const G float *in, G float *out, G u8 *oq, G float *ring, G float *S, const G float *cw, const G float *dtb,
                const G float *sa, const G float *nw, u32 pos, u32 cd, u32 nk, u32 nv, float eps, u32 T, u32 is, u32 os,
-               u32 qs, u32 c, u32 wfrom, u32 rw, u32 ns, G float *rec) {
-  const u32 h = wgid(), t0 = tid(), j = t0 & 127u, half = t0 >> 7, kh = h % nk, w = t0 >> 5, inner = nv * 128u;
+               u32 qs, u32 c, u32 wfrom, u32 rw, u32 ns, G float *rec, const G u8 *tr,
+               const G float *lazy_rec, u32 lazy_mask, unsigned long rls, u32 r_idx) {
+  (void)tr;
+  const u32 h = wgid(), t0 = tid(), j = t0 & 127u, half = t0 >> 7, kh = h % nk, w = t0 >> 5, l = lane(), inner = nv * 128u;
   const unsigned long slot = (unsigned long)nv * 16384u, own = (unsigned long)h * 16384u + half * 64u * 128u + j;
   const u32 ca = half ? nk * 128u + kh * 128u + j : kh * 128u + j, cv = 2u * nk * 128u + h * 128u + j;
+  G float *S_slot_own = S + c * slot + own;
   float st[64];
-  for (u32 ii = 0; ii < 64u; ii++) st[ii] = pos ? S[c * slot + own + ii * 128u] : 0.0f;
+  for (u32 ii = 0; ii < 64u; ii++) st[ii] = (pos || lazy_mask) ? S_slot_own[ii * 128u] : 0.0f;
+  const f32x4 w_ca = *(const G f32x4 *)(cw + ca * 4u);
+  const f32x4 w_cv = !half ? *(const G f32x4 *)(cw + cv * 4u) : (f32x4){0.0f, 0.0f, 0.0f, 0.0f};
+  float h0_a = pos >= 3u ? ring[((pos - 3u) & (GDN_RING - 1u)) * cd + ca] : 0.0f;
+  float h1_a = pos >= 2u ? ring[((pos - 2u) & (GDN_RING - 1u)) * cd + ca] : 0.0f;
+  float h2_a = pos >= 1u ? ring[((pos - 1u) & (GDN_RING - 1u)) * cd + ca] : 0.0f;
+  float h0_v = (!half && pos >= 3u) ? ring[((pos - 3u) & (GDN_RING - 1u)) * cd + cv] : 0.0f;
+  float h1_v = (!half && pos >= 2u) ? ring[((pos - 2u) & (GDN_RING - 1u)) * cd + cv] : 0.0f;
+  float h2_v = (!half && pos >= 1u) ? ring[((pos - 1u) & (GDN_RING - 1u)) * cd + cv] : 0.0f;
   const float dth = dtb[h], sah = sa[h], nwj = nw[j];
+  ie_gdn_lazy_apply(st, S_slot_own, lazy_rec, lazy_mask, rls, r_idx, nv, h, half, j, T > 0u && wfrom == 0u);
   for (u32 t = 0; t < T; t++) {
     const G float *it = in + t * is;
-    const float a = conv_ch(in, is, ring, cw, ca, t, pos, cd, rw && h == kh);
-    const float vv = half ? 0.0f : conv_ch(in, is, ring, cw, cv, t, pos, cd, rw);
+    const float xa = it[ca];
+    if (rw && h == kh) ring[((pos + t) & (GDN_RING - 1u)) * cd + ca] = xa;
+    float acc_a = h0_a * w_ca.x;
+    acc_a = __builtin_fmaf(h1_a, w_ca.y, acc_a);
+    acc_a = __builtin_fmaf(h2_a, w_ca.z, acc_a);
+    acc_a = __builtin_fmaf(xa, w_ca.w, acc_a);
+    h0_a = h1_a; h1_a = h2_a; h2_a = xa;
+    const float a = acc_a / (1.0f + __builtin_expf(-acc_a));
+    float vv = 0.0f;
+    if (!half) {
+      const float xv = it[cv];
+      if (rw) ring[((pos + t) & (GDN_RING - 1u)) * cd + cv] = xv;
+      float acc_v = h0_v * w_cv.x;
+      acc_v = __builtin_fmaf(h1_v, w_cv.y, acc_v);
+      acc_v = __builtin_fmaf(h2_v, w_cv.z, acc_v);
+      acc_v = __builtin_fmaf(xv, w_cv.w, acc_v);
+      h0_v = h1_v; h1_v = h2_v; h2_v = xv;
+      vv = acc_v / (1.0f + __builtin_expf(-acc_v));
+    }
     const float ss = wave_sum_all(a * a);
-    if (lane() == 0u) gd_r[w] = ss;
+    if (l == 0u) gd_r[w] = ss;
     lbarrier();
     const float n2 = half ? gd_r[4] + gd_r[5] + gd_r[6] + gd_r[7] : gd_r[0] + gd_r[1] + gd_r[2] + gd_r[3];
     const float an = a * (1.0f / __builtin_sqrtf(n2 + eps));
@@ -4982,10 +5009,16 @@ KERNEL ie_gdn1(const G float *in, G float *out, G u8 *oq, G float *ring, G float
     const float decay = __builtin_expf(sp * sah);
     if (rt && t0 == 0u) rt[0] = decay;
     lbarrier();
+    const float kl0 = gd_k[half * 64u + l], kl1 = gd_k[half * 64u + 32u + l];
+    const float ql0 = gd_q[half * 64u + l], ql1 = gd_q[half * 64u + 32u + l];
     float pk = 0.0f;
-    for (u32 ii = 0; ii < 64u; ii++) {
+    for (u32 ii = 0; ii < 32u; ii++) {
       st[ii] = st[ii] * decay;
-      pk += st[ii] * gd_k[half * 64u + ii];
+      pk += st[ii] * gdn_bcast_lane(kl0, ii);
+    }
+    for (u32 ii = 0; ii < 32u; ii++) {
+      st[32u + ii] = st[32u + ii] * decay;
+      pk += st[32u + ii] * gdn_bcast_lane(kl1, ii);
     }
     gd1_p[half][j] = pk;
     lbarrier();
@@ -4995,22 +5028,18 @@ KERNEL ie_gdn1(const G float *in, G float *out, G u8 *oq, G float *ring, G float
     float po = 0.0f;
     G float *Sw = S + ((c + t) % ns) * slot + own;
     const int wr = t >= wfrom && (!rec || t == 0u); /* uniform; with records only token 0's state is kept */
-    if (GDN_WRSPLIT && wr) GDN_SWEEP_UPD(gd_k, gd_q, 1) else GDN_SWEEP_UPD(gd_k, gd_q, GDN_WRSPLIT ? 0 : wr)
+    if (GDN_WRSPLIT && wr) GDN_SWEEP_UPD(ql0, ql1, 1); else GDN_SWEEP_UPD(ql0, ql1, GDN_WRSPLIT ? 0 : wr);
     gd1_p[half][j] = po;
     lbarrier();
     const float o = (gd1_p[0][j] + gd1_p[1][j]) * (1.0f / __builtin_sqrtf(128.0f));
     const float s2 = wave_sum_all(o * o);
-    if (lane() == 0u) gd_r[w] = s2;
+    if (l == 0u) gd_r[w] = s2;
     lbarrier();
     if (!half) { /* whole waves */
       const float n3 = gd_r[0] + gd_r[1] + gd_r[2] + gd_r[3];
       const float z = it[cd + h * 128u + j];
       const float y = o * (1.0f / __builtin_sqrtf(n3 / 128.0f + eps)) * nwj * (z / (1.0f + __builtin_expf(-z)));
-#ifdef IE_MEGA
-      out[t * os + h * 128u + j] = y;
-#else
       if (out) out[t * os + h * 128u + j] = y;
-#endif
       if (oq) quant_wave(y, (h * 128u + j) >> 5, oq + t * qs, inner >> 5);
     }
     lbarrier();
@@ -5057,7 +5086,6 @@ static LDS union {
 #ifndef GDN1P_FUSE
 #define GDN1P_FUSE 1
 #endif
-#include "ie_gdn_lazy.inc"
 GDN1P_KERNEL(const G float *in, G float *out, G u8 *oq, G float *ring, G float *S, const G float *cw, const G float *dtb,
                 const G float *sa, const G float *nw, u32 pos, u32 cd, u32 nk, u32 nv, float eps, u32 T, u32 is, u32 os,
                 u32 qs, u32 c, u32 wfrom, u32 rw, u32 ns, G float *rec, const G u8 *tr,
@@ -8826,13 +8854,18 @@ TR9_KERNEL(ie_gemv_raw_iq2s_tr9, IE_RQ_IQ2_S)
 TR9_KERNEL(ie_gemv_raw_iq1m_tr9, IE_RQ_IQ1_M)
 TR9_KERNEL(ie_gemv_raw_iq3s_tr9, IE_RQ_IQ3_S)
 #endif
+#endif /* !IE_MEGA */
 /* MAT_IQ4XS for 5 to 16 tokens, 2 rows per wave: as ie_gemv_iq4xsq8_tr (the same blocks per lane in the same order,
  * the same fma per row and token, so the sums are bitwise the same), with each token's activation loads shared by the
  * wave's two rows, the table-mapped weight words made once per row and block, and lane t finishing token t (as
  * gemv_raw_tr8_run). rows / 16 workgroups; src/hip.c launches it from the _tr arguments (IE_IQ4_TR8=0: ie_gemv_iq4xsq8_tr). */
 /* TR_TB: tokens whose activation loads a _tr_run step issues together (-DTR_TB=N at build time; 8 measured best) */
 #ifndef TR_TB
+#ifdef IE_MEGA
+#define TR_TB 4u
+#else
 #define TR_TB 8u
+#endif
 #endif
 #ifndef IQ4_TR8_R
 #define IQ4_TR8_R 2u
@@ -9079,6 +9112,7 @@ KERNEL ie_gemv_q5kq8_tr16(const G u32 *qw, const G u16 *qs, const G u8 *xq, G fl
                           const G float *bias, const G float *res, u32 xs, u32 ys, u32 rs) {
   gemv_q5k_tr_run(16u, qw, qs, xq, y, rows, nb, T, bias, res, xs, ys, rs);
 }
+#ifndef IE_MEGA
 /* One token of a gate + up + SwiGLU + Q8 quantization, each matrix any of MAT_Q8 (2), MAT_Q4K (3), MAT_Q6K (4),
  * MAT_Q5K (5), MAT_IQ4XS (6), as one launch (src/hip.c swiglu1_fuse; it replaces 2 or 3 launches). Workgroups
  * 0 .. ffn / 8 - 1 do 8 gate rows each (into y0), the next ffn / 8 the up rows (into y1), with the row functions of the

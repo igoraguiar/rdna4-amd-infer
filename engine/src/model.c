@@ -2831,12 +2831,12 @@ static int layer_in_q8(const layer *L) {
 
 uint32_t ie_att_long_min(void) { return getenv("IE_ATTN_LONG_MIN") ? (uint32_t)atoi(getenv("IE_ATTN_LONG_MIN")) : 1u; }
 
-/* Shape and environment of ie_attn_long: hd 256, up to 8 query heads per KV head, not the megakernel (IE_MK=1: its
- * attention is the older kernels), not an IE_ATTN debug mode, not IE_ATTN_LONG=0. */
+/* Shape and environment of ie_attn_long: hd 256, up to 8 query heads per KV head,
+ * not an IE_ATTN debug mode, not IE_ATTN_LONG=0. */
 int ie_att_long_ok(const model *m) {
-  const char *al = getenv("IE_ATTN_LONG"), *mk = getenv("IE_MK");
+  const char *al = getenv("IE_ATTN_LONG");
   const uint32_t grp = m->n_kv ? m->n_head / m->n_kv : 0u;
-  return !(al && al[0] == '0') && !getenv("IE_ATTN") && !(mk && mk[0] == '1') && m->arch != ARCH_FLINT && (m->hd == 256u || m->hd == 128u /* ie_attn_long128 */) && grp >= 1u &&
+  return !(al && al[0] == '0') && !getenv("IE_ATTN") && m->arch != ARCH_FLINT && (m->hd == 256u || m->hd == 128u /* ie_attn_long128 */) && grp >= 1u &&
          grp <= 8u && m->n_head % m->n_kv == 0u;
 }
 

@@ -129,13 +129,13 @@ $(B)/ie_kernels_q8.hsaco $(B)/ie_kernels_q4.hsaco $(B)/ie_kernels_q5.hsaco $(B)/
 # multi-token GEMVs with 4 rows per wave: the 8-row ones make it spill).
 # At most 192 VGPRs and 16 KB of LDS: two workgroups per CU (128). tools/mk_gen.py writes the table of all these kernels (their
 # argument layout) for kernels/ie_mk.c and src/hip.c.
-MK_DECODE = ie_embed_q8,ie_embed_q4,ie_embed_f32,ie_rope_kv,ie_gemv_q4q8,ie_rmsnorm,ie_gemv_q4kq8,ie_gemv_q6kq8,ie_gemv_q8q8,ie_gemv_f32,ie_swiglu,ie_gdn1,ie_qkn_rope_kv,ie_attn_split,ie_attn_kv,ie_argmax,ie_copy_rows,ie_gemv_raw_q2k,ie_gemv_raw_iq2xxs,ie_gemv_raw_iq2xs,ie_gemv_raw_iq3xxs,ie_gemv_raw_iq1s,ie_gemv_raw_iq2s,ie_gemv_raw_iq1m,ie_gemv_raw_iq3s,ie_gemv_raw_q2k_tr,ie_gemv_raw_iq2xxs_tr,ie_gemv_raw_iq2xs_tr,ie_gemv_raw_iq3xxs_tr,ie_gemv_raw_iq1s_tr,ie_gemv_raw_iq2s_tr,ie_gemv_raw_iq1m_tr,ie_gemv_raw_iq3s_tr,ie_gemv_iq4xsq8
+MK_DECODE = ie_embed_q8,ie_embed_q4,ie_embed_f32,ie_rope_kv,ie_gemv_q4q8,ie_rmsnorm,ie_rmsnorm_f,ie_rmsnorm_mt,ie_quant_q8,ie_gemv_q4kq8,ie_gemv_q6kq8,ie_gemv_q8q8,ie_gemv_f32,ie_swiglu,ie_gdn1,ie_qkn_rope_kv,ie_attn_split,ie_attn_kv,ie_attn_unrot,ie_argmax,ie_copy_rows,ie_gemv_raw_q2k,ie_gemv_raw_iq2xxs,ie_gemv_raw_iq2xs,ie_gemv_raw_iq3xxs,ie_gemv_raw_iq1s,ie_gemv_raw_iq2s,ie_gemv_raw_iq1m,ie_gemv_raw_iq3s,ie_gemv_raw_q2k_tr,ie_gemv_raw_iq2xxs_tr,ie_gemv_raw_iq2xs_tr,ie_gemv_raw_iq3xxs_tr,ie_gemv_raw_iq1s_tr,ie_gemv_raw_iq2s_tr,ie_gemv_raw_iq1m_tr,ie_gemv_raw_iq3s_tr,ie_gemv_q5kq8,ie_gemv_iq4xsq8
 # flint decode: ie_mk_flint.hsaco; ie_mk_flintl.hsaco with ie_attn_gq too, for
 # long positions (a call in the megakernel: about 0.4 ms per token slower
 # for all the other kernels, measured, so only where it pays)
-MK_FLINT = ie_embed_q8,ie_embed_q4,ie_embed_f32,ie_rmsnorm,ie_gemv_q4kq8,ie_gemv_q6kq8,ie_gemv_q8q8,ie_gemv_f32,ie_swiglu,ie_argmax,ie_copy_rows,ie_gemv_q5kq8,ie_gemv_iq4xsq8,ie_gexp,ie_moe_route,ie_moe_sum,ie_qkn_rope_kv2,ie_attn_sw
+MK_FLINT = ie_embed_q8,ie_embed_q4,ie_embed_f32,ie_rmsnorm,ie_rmsnorm_f,ie_rmsnorm_mt,ie_gemv_q4kq8,ie_gemv_q6kq8,ie_gemv_q8q8,ie_gemv_f32,ie_swiglu,ie_argmax,ie_copy_rows,ie_gemv_q5kq8,ie_gemv_iq4xsq8,ie_gexp,ie_moe_route,ie_moe_sum,ie_qkn_rope_kv2,ie_attn_sw
 MK_FLINTL = $(MK_FLINT),ie_attn_gq
-MK_MTP = ie_embed_q8,ie_rmsnorm,ie_rmsnorm_t,ie_quant_q8,ie_swiglu,ie_gdn1,ie_qkn_rope_kv,ie_attn_split,ie_attn_split_t,ie_attn_kv,ie_argmax,ie_gemv_q4q8,ie_gemv_q4kq8,ie_gemv_q6kq8,ie_gemv_q8q8,ie_gemv_f32,ie_gemv_f32_t,ie_gemv_q4kq8_tr,ie_gemv_q6kq8_tr,ie_gemv_q8q8_tr,ie_copy_rows,ie_gemv_raw_q2k,ie_gemv_raw_iq2xxs,ie_gemv_raw_iq2xs,ie_gemv_raw_iq3xxs,ie_gemv_raw_iq1s,ie_gemv_raw_iq2s,ie_gemv_raw_iq1m,ie_gemv_raw_iq3s,ie_gemv_raw_q2k_tr,ie_gemv_raw_iq2xxs_tr,ie_gemv_raw_iq2xs_tr,ie_gemv_raw_iq3xxs_tr,ie_gemv_raw_iq1s_tr,ie_gemv_raw_iq2s_tr,ie_gemv_raw_iq1m_tr,ie_gemv_raw_iq3s_tr,ie_gemv_iq4xsq8
+MK_MTP = ie_embed_q8,ie_embed_q4,ie_embed_f32,ie_embed_q8_batch,ie_rmsnorm,ie_rmsnorm_f,ie_rmsnorm_mt,ie_rmsnorm_t,ie_quant_q8,ie_swiglu,ie_gdn1,ie_qkn_rope_kv,ie_attn_split,ie_attn_split_t,ie_attn_kv,ie_attn_unrot,ie_argmax,ie_gemv_q4q8,ie_gemv_q4kq8,ie_gemv_q6kq8,ie_gemv_q8q8,ie_gemv_f32,ie_gemv_f32_t,@ie_gemv_q4kq8_tr,@ie_gemv_q6kq8_tr,@ie_gemv_q8q8_tr,@ie_gemv_q8q8_ts,@ie_gemv_q8q8_t,ie_copy_rows,ie_gemv_raw_q2k,ie_gemv_raw_iq2xxs,ie_gemv_raw_iq2xs,ie_gemv_raw_iq3xxs,ie_gemv_raw_iq1s,ie_gemv_raw_iq2s,ie_gemv_raw_iq1m,ie_gemv_raw_iq3s,ie_gemv_raw_q2k_tr,ie_gemv_raw_iq2xxs_tr,ie_gemv_raw_iq2xs_tr,ie_gemv_raw_iq3xxs_tr,ie_gemv_raw_iq1s_tr,ie_gemv_raw_iq2s_tr,ie_gemv_raw_iq1m_tr,ie_gemv_raw_iq3s_tr,ie_gemv_q5kq8,@ie_gemv_q5kq8_tr4,@ie_gemv_q5kq8_tr8,ie_gemv_iq4xsq8,ie_gemv_iq4xsq8_tr,@ie_gemv_iq4xsq8_tr8
 MK_INKLING = ie_embed_q8,ie_quant_q8,ie_gemv_q8q8,ie_gemv_q4kq8,ie_gemv_q6kq8,ie_gemv_f32,ie_add,ie_copy_rows,ie_kv_store,ie_gate,ie_moe_route,ie_logit_cap,ie_argmax,ie_inkling_rmsnorm_mt_r1,ie_inkling_attn_res_r1,ie_inkling_vclip_r1,ie_inkling_sconv_r1,ie_inkling_loop_gate_r1,ie_inkling_gemv_q8_small_r1,ie_inkling_gemv_q8_nb2_r1,ie_inkling_rel_attn_dec_r1,ie_inkling_gexp_raw_iq3xxs_r1,ie_inkling_gexp_raw_iq3xxs_r3,@ie_inkling_gexp_iq4nl_r1,ie_inkling_gexp_iq4nl_r3,ie_inkling_situ_r1,ie_inkling_moe_sum_r1,ie_inkling_lc_prenorm_q8_r2,ie_inkling_lc_wfg_gate_r2,ie_inkling_sconv_add_r2,ie_inkling_gate_q8_r2
 MK_INKLING_VER = ie_gemv_q8q8_tr,@ie_gemv_q8q8_ts,@ie_gemv_q8q8_t,ie_gemv_q4kq8_tr,ie_gemv_q6kq8_tr,ie_kv_store_t,ie_sconv_ring_store,ie_moe_route,ie_copy_rows,ie_add_t,ie_logit_cap,ie_argmax,ie_inkling_embed_q8_batch_r2,ie_inkling_rmsnorm_mt_r1,ie_inkling_attn_res_r1,ie_inkling_vclip_r1,ie_inkling_sconv_r1,ie_inkling_sconv_add_r2,ie_inkling_sconv_hist_r4,ie_inkling_lc_prenorm_q8_r2,ie_inkling_lc_wfg_gate_r2,ie_inkling_rel_attn_ver_r4,ie_inkling_gate_q8_r2,ie_inkling_gemv_f32_router_ver_r4,ie_inkling_moe_sort_r1,ie_inkling_gexp_raw_iq3xxs_ver_r4,ie_inkling_gexp_iq4nl_ver_r4,ie_inkling_situ_r1,ie_inkling_moe_sum_r1
 $(B)/ie_mk_gen.h: tools/mk_gen.py kernels/ie_mk.c kernels/ie_kernels.c $(wildcard kernels/ie_inkling_*.inc) Makefile | $(B)
@@ -144,7 +144,7 @@ $(B)/ie_mk_gen.h: tools/mk_gen.py kernels/ie_mk.c kernels/ie_kernels.c $(wildcar
 # so two workgroups per CU; the host checks the count with a launch at load)
 $(B)/ie_mk.ll: kernels/ie_mk.c kernels/ie_kernels.c $(KERNEL_HDR) $(B)/ie_mk_gen.h prof/sm_profiler.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -I$(B) -DMKS_DECODE -S -emit-llvm -o $@.tmp $<
-	sed -E -e '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
+	sed -E -e '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "amdgpu-waves-per-eu"="8,16" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
 $(B)/ie_mk_mtp.ll: kernels/ie_mk.c kernels/ie_kernels.c $(KERNEL_HDR) $(B)/ie_mk_gen.h prof/sm_profiler.h | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -I$(B) -DMKS_MTP -S -emit-llvm -o $@.tmp $<
@@ -253,7 +253,7 @@ gfx1100-check-build: $(B)/wmma_gfx1100_check $(B)/wmma_gfx1100.hsaco $(B)/kernel
 # Keep RDNA3 code objects apart from the RDNA4 modules. Only the shared
 # engine is built: the optional Inkling/Saluki gfx12 modules are excluded.
 gfx1100:
-	$(MAKE) B=build-gfx1100 GPU_ARCH=gfx1100 GPU_CC=$(ROCM_PATH)/bin/amdclang GPU_LD=$(ROCM_PATH)/lib/llvm/bin/ld.lld build-gfx1100/ie-run build-gfx1100/ie-serve build-gfx1100/ie_kernels.hsaco
+	$(MAKE) B=build-gfx1100 GPU_ARCH=gfx1100 GPU_CC=$(ROCM_PATH)/bin/amdclang GPU_LD=$(ROCM_PATH)/lib/llvm/bin/ld.lld build-gfx1100/ie-run build-gfx1100/ie-serve build-gfx1100/ie_kernels.hsaco build-gfx1100/ie_mk.hsaco build-gfx1100/ie_mk_mtp.hsaco
 
 gfx1100-q8: gfx1100
 	$(MAKE) B=build-gfx1100 GPU_ARCH=gfx1100 GPU_CC=$(ROCM_PATH)/bin/amdclang GPU_LD=$(ROCM_PATH)/lib/llvm/bin/ld.lld build-gfx1100/ie_kernels_q8.hsaco

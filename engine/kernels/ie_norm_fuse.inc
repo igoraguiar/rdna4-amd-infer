@@ -25,8 +25,6 @@
  *                            cat == NULL and e_out == NULL dead-buffer skipping.
  */
 
-#ifndef IE_MEGA
-
 static LDS float nf_sh[8][128] __attribute__((aligned(16)));
 
 /* Normalize + optional FP32 store + optional Q8_0 quantize (into block range
@@ -112,6 +110,8 @@ KERNEL ie_rmsnorm_mt(const G float *x, const G float *w, G float *y, u32 n, floa
   x = TOKC(x, xs), y = TOK(y, ys), q = TOK(q, qs);
   nf_rmsnorm_slice_f32(x, w, y, n, eps, 1.0f, (G float *)0, q, 0u, n >> 5, wgid());
 }
+
+#ifndef IE_MEGA
 
 /* 2. Multi-token RMSNorm with optional fused residual add (u = res + x -> optional x_out).
  *    Grid: launch_t(b, K_RMSNORM_RES_MT, (n + 1023u) / 1024u, T, args).

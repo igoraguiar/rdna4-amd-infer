@@ -1660,7 +1660,7 @@ static struct {
   void *dring[MK_RING]; /* device lists (one per ring buffer: a launch reads its own) */
   u32 *ws;           /* device: barrier counter, abort flag */
   volatile u32 *hflag; /* pinned: the abort flag after the last launch */
-  u32 n, base, pf, pfall, join;
+  u32 n, base, pf, pfall, join, tmax;
   uint64_t joined;
   uint64_t launches, cmds;
   /* IE_MK_PROF=1: per command the clock at its end; per kernel the sum */
@@ -1681,7 +1681,11 @@ static struct {
 /* The GEMV kernels whose weights can be streamed ahead: the repacked ones and
  * the raw-block ones (the latter are 64% of a 27B IQ2 decode). */
 static int mk_is_gemv(int k) {
-  return k == K_GEMV_Q4K || k == K_GEMV_Q6K || k == K_GEMV_Q8 || (k >= K_GEMV_RAW_Q2K && k <= K_GEMV_RAW_IQ3S);
+  return k == K_GEMV_Q4K || k == K_GEMV_Q6K || k == K_GEMV_Q8 || k == K_GEMV_Q5K || k == K_GEMV_IQ4XS ||
+         k == K_GEMV_Q4K_TR || k == K_GEMV_Q6K_TR || k == K_GEMV_Q8_TR || k == K_GEMV_Q8_TS || k == K_GEMV_Q8_T ||
+         k == K_GEMV_Q5K_TR4 || k == K_GEMV_Q5K_TR8 || k == K_GEMV_Q5K_TR16 ||
+         k == K_GEMV_IQ4XS_TR || k == K_GEMV_IQ4XS_TR8 || k == K_GEMV_IQ4XS_TR16 ||
+         (k >= K_GEMV_RAW_Q2K && k <= K_GEMV_RAW_IQ3S);
 }
 /* Bytes of the first weight array of a GEMV command (exact for the raw kinds:
  * rows * (nb/8) * block bytes, which the type in the command selects). */
@@ -1692,7 +1696,7 @@ static uint64_t mk_wbytes(int k, const unsigned char *c) {
     return (uint64_t)rows * (nb / 8u) * (uint64_t)ie_rawq_bs(type);
   }
   memcpy(&rows, c + 48, 4), memcpy(&nb, c + 52, 4);
-  return (uint64_t)rows * nb * (k == K_GEMV_Q8 ? 32u : 16u);
+  return (uint64_t)rows * nb * (k == K_GEMV_Q8 || k == K_GEMV_Q8_TR || k == K_GEMV_Q8_TS || k == K_GEMV_Q8_T ? 32u : 16u);
 }
 /* Weights are immutable, so the next GEMV's stream can be started while this
  * phase waits (Hazy's weight prefetch, Cohere's "stream before the dependency
@@ -1704,7 +1708,7 @@ static void mk_prefetch(void) {
   if (!mk.pf) return;
   for (u32 i = 0; i + 1u < mk.n; i++) {
     const int ki = mk.kof[i];
-    if (mk.pfall == 0 && (ki == K_GEMV_Q4K || ki == K_GEMV_Q6K || ki == K_GEMV_Q8)) continue; /* memory busy */
+    if (mk.pfall == 0 && mk_is_gemv(ki)) continue; /* memory busy */
     u32 j = i + 1u;
     for (; j < mk.n && !mk_is_gemv(mk.kof[j]); j++) {
     }
@@ -1790,11 +1794,18 @@ static int mk_gemv_rng(u32 i, mk_rng *g) {
     g->s = mk_sr1(p[4], (uint64_t)rows * 4u, 0, 1);
     g->b = mk_sr1(p[3], (uint64_t)rows * 4u, 0, 1);
     return 1;
-  } else if (k == K_GEMV_Q4K_TR || k == K_GEMV_Q6K_TR || k == K_GEMV_Q8_TR || k == K_GEMV_Q8_TS) {
+  } else if (k == K_GEMV_Q4K_TR || k == K_GEMV_Q6K_TR || k == K_GEMV_Q8_TR || k == K_GEMV_Q8_TS || k == K_GEMV_Q8_T) {
     /* qw qs xq y rows nb bias res T xs ys rs: T tokens; xs in bytes, ys and rs in floats */
     memcpy(p, c, 32), memcpy(&rows, c + 32, 4), memcpy(&n2, c + 36, 4), memcpy(p + 4, c + 40, 16), memcpy(t, c + 56, 16);
     g->r = mk_sr1(p[2], (uint64_t)n2 * 40u, t[1], t[0]), g->w = mk_sr1(p[3], (uint64_t)rows * 4u, t[2] * 4ull, t[0]);
     g->s = mk_sr1(p[5], (uint64_t)rows * 4u, t[3] * 4ull, t[0]);
+  } else if (k == K_GEMV_Q5K_TR4 || k == K_GEMV_Q5K_TR8 || k == K_GEMV_Q5K_TR16 ||
+             k == K_GEMV_IQ4XS_TR || k == K_GEMV_IQ4XS_TR8 || k == K_GEMV_IQ4XS_TR16) {
+    /* qw qs xq y rows nb T [pad] bias res xs ys rs: T tokens; xs, ys and rs in bytes */
+    memcpy(p, c, 32), memcpy(&rows, c + 32, 4), memcpy(&n2, c + 36, 4), memcpy(&t[0], c + 40, 4);
+    memcpy(p + 4, c + 48, 16), memcpy(t + 1, c + 64, 12);
+    g->r = mk_sr1(p[2], (uint64_t)n2 * 40u, t[1], t[0]), g->w = mk_sr1(p[3], (uint64_t)rows * 4u, t[2], t[0]);
+    g->s = mk_sr1(p[5], (uint64_t)rows * 4u, t[3], t[0]);
   } else if (k == K_GEXP) {
     /* qw qs xq y rows nb route qwn qsn astr bstr kind; grid y: the K slots (xq: astr apart, or one input; y: bstr apart) */
     u32 gy, as, bs;
@@ -1915,12 +1926,8 @@ static int mk_ok_k(int k) { return !mk.rec || (mk.id[k] >= 0 && mk_in_set[mk.set
 static int mk_put(int k, unsigned gx, unsigned gy, unsigned lds_bytes, void **args) {
   if (!mk.rec) return 0;
   if (lds_bytes || mk.id[k] < 0 || !mk_in_set[mk.set][mk.id[k]]) {
-    /* a kernel the build does not have: the runs of this kind go back to
-     * launches (a list cut at every such kernel is slower than launches) */
-    if (!mk.off[mk.set])
-      fprintf(stderr, "gpu: megakernel off for %s runs (%s is not in it)\n", mk_setname[mk.set],
-              kname[k]);
-    mk.off[mk.set] = 1;
+    /* a kernel the build does not have (e.g. ie_attn_long_fd or rotated/quantized KV ops):
+     * flush the recorded command slice first and let this kernel launch normally on cur_stream */
     mk_flush();
     return 0;
   }
@@ -1935,7 +1942,9 @@ static int mk_put(int k, unsigned gx, unsigned gy, unsigned lds_bytes, void **ar
   const int fk = k == K_GEMV_Q4K || k == K_GEMV_Q6K || k == K_GEMV_Q8 || k == K_GEMV_Q4 || k == K_GEMV_Q5K || k == K_GEMV_IQ4XS ||
                  k == K_INK_GEMV_Q8_NB2 || (k >= K_GEMV_RAW_Q2K && k <= K_GEMV_RAW_IQ3S_TR);
   const int fr = (fk && !*(void **)args[8]) || k == K_GEMV_Q4K_TR || k == K_GEMV_Q6K_TR || k == K_GEMV_Q8_TR ||
-                 k == K_GEMV_Q8_TS || k == K_GEMV_Q8_T || k == K_SWIGLU || k == K_EMBED_Q8 || k == K_EMBED_Q4 || k == K_EMBED_F32 ||
+                 k == K_GEMV_Q8_TS || k == K_GEMV_Q8_T || k == K_GEMV_Q5K_TR4 || k == K_GEMV_Q5K_TR8 || k == K_GEMV_Q5K_TR16 ||
+                 k == K_GEMV_IQ4XS_TR || k == K_GEMV_IQ4XS_TR8 || k == K_GEMV_IQ4XS_TR16 ||
+                 k == K_SWIGLU || k == K_EMBED_Q8 || k == K_EMBED_Q8_BATCH || k == K_EMBED_Q4 || k == K_EMBED_F32 ||
                  k == K_ROPE_KV || k == K_QUANT || k == K_GEXP || k == K_MOE_SUM || k == K_MOE_ROUTE ||
                  k == K_ADD || k == K_ADD_T || k == K_COPY_ROWS || k == K_KV || k == K_KV_T || k == K_GATE || k == K_LOGIT_CAP ||
                  k == K_SCONV_RING || k == K_INK_VCLIP || k == K_INK_SCONV || k == K_INK_LOOP_GATE || k == K_INK_SITU ||
@@ -3006,7 +3015,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       if ((m->arch != ARCH_QWEN35 && m->arch != ARCH_INKLING2 && !m->qk_norm) || m->hd % 32u || m->hd > 256u) /* qwen35, qwen3, inkling2 */
         ie_die("%s: the %s KV cache is for the qwen35 and qwen3 architectures with head size a multiple of 32 up to 256 (this model: arch %d, head size %u)",
                vn, b->kvq5 ? "Q5_1" : "4-bit", (int)m->arch, (unsigned)m->hd);
-      if (mk_req) ie_die("%s does not work with the megakernel (IE_MK=1 / IE_MK_INKLING=1): its attention reads an fp16 cache", vn);
+      if (mk_req && m->arch == ARCH_INKLING2) ie_die("%s does not work with the megakernel (IE_MK=1 / IE_MK_INKLING=1): its attention reads an fp16 cache", vn);
       fprintf(stderr, "gpu: KV cache %s (%zu bytes per position and layer, q8_0: %zu, fp16: %zu)\n", b->kvq5 ? "Q5_1" : "4 bit",
               b->kvrowb, (size_t)m->n_kv * (m->hd + m->hd / 16u), (size_t)m->n_kv * m->hd * 2u);
     }
@@ -3015,7 +3024,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       if ((m->arch != ARCH_QWEN35 && m->arch != ARCH_INKLING2 && !m->qk_norm) || m->hd % 32u || m->hd > 256u) /* qwen35, qwen3, inkling2 */
         ie_die("IE_KV_Q8=1: the q8 KV cache is for the qwen35 and qwen3 architectures with head size a multiple of 32 up to 256 (this model: arch %d, head size %u)",
                (int)m->arch, (unsigned)m->hd);
-      if (mk_req) ie_die("IE_KV_Q8=1 does not work with the megakernel (IE_MK=1 / IE_MK_INKLING=1): its attention reads an fp16 cache");
+      if (mk_req && m->arch == ARCH_INKLING2) ie_die("IE_KV_Q8=1 does not work with the megakernel (IE_MK=1 / IE_MK_INKLING=1): its attention reads an fp16 cache");
       fprintf(stderr, "gpu: KV cache q8_0 (%zu bytes per position and layer, fp16: %zu)\n", b->kvrowb,
               (size_t)m->n_kv * m->hd * 2u);
     }
@@ -3025,25 +3034,25 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       if (want && !b->kvrot) ie_die("IE_KV_ROT=1: %s has no ie_qkn_rope_kv_rot / ie_attn_unrot", hsaco);
       if (want && (m->arch != ARCH_QWEN35 || m->hd < 32u || m->hd > 256u || (m->hd & (m->hd - 1u))))
         ie_die("IE_KV_ROT=1: for the qwen35 architecture with a power-of-two head size 32 .. 256 (head size %u)", (unsigned)m->hd);
-      if (want && mk_req) ie_die("IE_KV_ROT=1 does not work with the megakernel (IE_MK=1 / IE_MK_INKLING=1)");
+      if (want && mk_req && m->arch == ARCH_INKLING2) ie_die("IE_KV_ROT=1 does not work with the megakernel (IE_MK=1 / IE_MK_INKLING=1)");
       b->kvrot = want;
       if (want) fprintf(stderr, "gpu: KV cache rotated (Walsh-Hadamard, %u values per head)\n", (unsigned)m->hd);
     }
     if (mk_req && m->arch == ARCH_INKLING2 && b->kvb != 2u)
       ie_die("IE_MK / IE_MK_INKLING requires an f16 KV module (kvb=%u)", b->kvb);
   }
-  free(q8path);
   /* The megakernel (IE_MK=1; off by default: separate launches are faster
    * on gfx1201, research/raw-gemv-experiments.md): decode steps (ie_mk.hsaco) and
    * verify runs (ie_mk_mtp.hsaco) through it; the files next to the kernels. IE_MK_NP,
    * IE_MK_NP_MTP: the workgroups, default 128: two per CU, the most that are
    * resident with 192 VGPRs and 14 KB of LDS (the hardware places a
    * workgroup in one CU: the occupancy query, per WGP, says 4) */
-  /* IE_MK=1 (or IE_MK_INKLING=1 for Inkling-2; IE_MK_INKLING=0 forces off): on. Never enabled for non-f16/rotated KV. */
+  /* IE_MK=1 (or IE_MK_INKLING=1 for Inkling-2; IE_MK_INKLING=0 forces off): on.
+   * For non-f16/rotated KV on non-Inkling2, KV-cache kernels flush piecewise around the active KV module. */
   const char *mke = getenv("IE_MK");
   const char *mkie = m->arch == ARCH_INKLING2 ? getenv("IE_MK_INKLING") : NULL;
   int mkon = mkie ? (mkie[0] == '1') : (mke && mke[0] == '1');
-  if (b->kvq8 || b->kvq4 || b->kvb != 2u || b->kvrot) mkon = 0;
+  if (m->arch == ARCH_INKLING2 && (b->kvq8 || b->kvq4 || b->kvb != 2u || b->kvrot)) mkon = 0;
   if (mkon) {
     const char *sl = strrchr(hsaco, '/'), *sb = strrchr(hsaco, '\\');
     if (!sl || (sb && sb > sl)) sl = sb;
@@ -3094,6 +3103,11 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
         if (q && (q[kl] == ',' || q[kl] == 0) && (q == skip || q[-1] == ',')) mk.id[i] = -1;
       }
     }
+    if (b->kvq8 || b->kvq4 || b->kvb != 2u || b->kvrot) {
+      mk.id[K_ROPE_KV] = mk.id[K_QKN_ROPE_KV] = mk.id[K_QKN_ROPE_KV2] = -1;
+      mk.id[K_KV] = mk.id[K_KV_T] = -1;
+      mk.id[K_ATTN] = mk.id[K_ATTN_SPLIT] = mk.id[K_ATTN_SPLIT_T] = mk.id[K_ATTN_KV] = mk.id[K_ATTN_SW] = mk.id[K_ATTN_GQ] = -1;
+    }
     mk.np[MKSET_DECODE] = getenv("IE_MK_NP") ? (u32)atoi(getenv("IE_MK_NP")) : 128u;
     mk.np[MKSET_MTP] = getenv("IE_MK_NP_MTP") ? (u32)atoi(getenv("IE_MK_NP_MTP")) : 128u;
     mk.np[MKSET_FLINT] = mk.np[MKSET_FLINTL] = mk.np[MKSET_DECODE];
@@ -3103,6 +3117,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
      * (measured, MTP code 7 drafts: launches 94.2, 3: 99.2, 1: 98.4 tokens/s; a draft has
      * few launches, and a cooperative launch costs more than an ordinary one) */
     mk.mtp = getenv("IE_MK_MTP") ? atoi(getenv("IE_MK_MTP")) : 3;
+    mk.tmax = getenv("IE_MK_TMAX") ? (u32)atoi(getenv("IE_MK_TMAX")) : 4u;
     mk.light = !getenv("IE_MK_LIGHT") || atoi(getenv("IE_MK_LIGHT")) != 0;
     mk.free = !getenv("IE_MK_FREE") || atoi(getenv("IE_MK_FREE")) != 0; /* 0: the waves meet before every body */
     mk.pfall = getenv("IE_MK_PFALL") != NULL;
@@ -3220,7 +3235,9 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
           mk.off[st] = 1;
           break;
         }
-        mk.np[st] /= 2u;
+        if (mk.np[st] > 96u) mk.np[st] = 96u;
+        else if (mk.np[st] > 64u) mk.np[st] = 64u;
+        else mk.np[st] /= 2u;
       }
       HIP(H.Memset(mk.ws, 0, 64));
     }
@@ -3302,7 +3319,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
    * (IE_ATT_MAX_SPLIT) never applies. ie_attn_long keeps its partial results (at_lstride per token) in the same area.
    * model.c sizes OP_ATTN's scores buffer, the part area of one token, the same way (ie_att_part_floats). */
   b->long_min = ie_att_long_min();
-  const int lw = b->has_long && !mk.on && m->arch != ARCH_INKLING2 && ie_att_long_ok(m);
+  const int lw = b->has_long && m->arch != ARCH_INKLING2 && ie_att_long_ok(m);
   const uint32_t old_ctx = lw && b->long_min < g->n_ctx ? b->long_min : g->n_ctx;
   b->at_pstride = m->n_head * ie_att_max_split(old_ctx) * (m->hd + 2u);
   b->at_lstride = lw ? m->n_head * ie_atl_parts(g->n_ctx) * IE_ATL_PSZ : 0u;
@@ -3370,7 +3387,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
   int has_full_kv = 0;
   for (uint32_t i = 0; i < m->n_kvl; i++)
     if (g->kv_len[i] == g->n_ctx) has_full_kv = 1;
-  b->kv_grow = (!mk.on || m->arch == ARCH_INKLING2) && m->arch != ARCH_FLINT && (kv_all_full(g, m) || (m->arch == ARCH_INKLING2 && has_full_kv)) &&
+  b->kv_grow = m->arch != ARCH_FLINT && (kv_all_full(g, m) || (m->arch == ARCH_INKLING2 && has_full_kv)) &&
                !(getenv("IE_KV_GROW") && getenv("IE_KV_GROW")[0] == '0');
   if (b->ink_glob_kv_mode && !b->kv_grow) ie_die("IE_INK_GLOB_KV requires IE_KV_GROW!=0");
   if (b->kv_grow) {
@@ -3712,6 +3729,7 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       }
     }
   }
+  free(q8path);
 
   b->d = calloc(g->n_ops, sizeof(dop));
   for (uint32_t i = 0; i < g->n_ops; i++) {
@@ -5083,7 +5101,7 @@ static void norm_launch(gpu_backend *b, void *A, void *w0, void *Bout, u32 n, fl
       ((uintptr_t)A & 15u) == 0u && (T == 1u || (xs & 15u) == 0u) && ((uintptr_t)w0 & 15u) == 0u &&
       (!Bout || (((uintptr_t)Bout & 15u) == 0u && (T == 1u || (ys & 15u) == 0u))))
     launch_t(b, K_INK_RMSNORM_MT, 1u, T, args);
-  else if (T >= 1u && nmt && b->has_norm_mt && !mk.rec && (n & 31u) == 0u && ((uintptr_t)A & 15u) == 0u &&
+  else if (T >= 1u && nmt && b->has_norm_mt && mk_ok_k(K_RMSNORM_MT) && (n & 31u) == 0u && ((uintptr_t)A & 15u) == 0u &&
       (T == 1u || (xs & 15u) == 0u) && ((uintptr_t)w0 & 15u) == 0u &&
       (!Bout || (distinct && ((uintptr_t)Bout & 15u) == 0u && (T == 1u || (ys & 15u) == 0u))))
     launch_t(b, K_RMSNORM_MT, (n + 1023u) / 1024u, T, args);
@@ -5142,7 +5160,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
       }
       case OP_RMSNORM: {
         u32 xs = g->bufs[o->a].stride, ys = g->bufs[o->b].stride, qs = o->qo >= 0 ? g->bufs[o->qo].stride : 0u;
-        void *Bout = (o->dead_b && Q && !mk.rec && deadb_on()) ? NULL : B;
+        void *Bout = (o->dead_b && Q && deadb_on()) ? NULL : B;
         norm_launch(b, A, w0, Bout, n, eps, Q, xs, ys, qs, T, o->a != o->b);
         break;
       }
@@ -5578,17 +5596,17 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
           /* verify / short prefill: ie_gemv_iq4xsq8_tr / _tr8 / _tr16, the weights read once in one pass up to 16 tokens */
           if (NW) ie_die("IQ4_XS GEMV of several tokens: no fused norm");
           u32 xs = g->bufs[o->a].stride, ys = g->bufs[o->b].stride, rs = o->res >= 0 ? g->bufs[o->res].stride : 0u;
-          const int use_tr16 = T >= 10u && T <= 16u && b->has_iq4tr16 && iq4_tr8_on() && !mk.rec;
-          const u32 tmax = use_tr16 ? 16u : (tr_tmax() == 8u && T == TR8_TMAX && b->has_iq4tr8 && iq4_tr8_on() && !mk.rec ? TR8_TMAX : tr_tmax());
+          const int use_tr16 = T >= 10u && T <= 16u && b->has_iq4tr16 && iq4_tr8_on() && mk_ok_k(K_GEMV_IQ4XS_TR16);
+          const u32 tmax = use_tr16 ? 16u : (tr_tmax() == 8u && T == TR8_TMAX && b->has_iq4tr8 && iq4_tr8_on() && mk_ok_k(K_GEMV_IQ4XS_TR8) ? TR8_TMAX : tr_tmax());
           for (u32 t0 = 0; t0 < T;) {
             u32 TT = T - t0 < tmax ? T - t0 : tmax;
             void *At = (void *)((uint8_t *)A + (size_t)t0 * xs), *Bt = (void *)((uint8_t *)B + (size_t)t0 * ys);
             void *Rt = R ? (void *)((uint8_t *)R + (size_t)t0 * rs) : NULL;
             void *ta[] = {&w0, &w1, &At, &Bt, &rows, &nb, &TT, &bias, &Rt, &xs, &ys, &rs};
-            if (TT >= 10u && TT <= 16u && b->has_iq4tr16 && iq4_tr8_on() && !mk.rec) {
+            if (TT >= 10u && TT <= 16u && b->has_iq4tr16 && iq4_tr8_on() && mk_ok_k(K_GEMV_IQ4XS_TR16)) {
               const u32 g16 = (rows + 8u * tr_rows() - 1u) / (8u * tr_rows());
               launch(b, K_GEMV_IQ4XS_TR16, g16 >= 253u && g16 <= 256u ? 257u : g16, ta);
-            } else if (TT >= iq4_tr8_min() && TT <= TR8_TMAX && b->has_iq4tr8 && iq4_tr8_on() && !mk.rec) {
+            } else if (TT >= iq4_tr8_min() && TT <= TR8_TMAX && b->has_iq4tr8 && iq4_tr8_on() && mk_ok_k(K_GEMV_IQ4XS_TR8)) {
               const u32 g16 = (rows + 8u * tr_rows() - 1u) / (8u * tr_rows());
               launch(b, K_GEMV_IQ4XS_TR8, g16 >= 253u && g16 <= 256u ? 257u : g16, ta); /* as gemv_groups */
             } else launch(b, K_GEMV_IQ4XS_TR, gemv_groups(rows), ta);
@@ -5598,11 +5616,19 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         }
         static int q5tr = -1; /* IE_Q5K_TR=0: short Q5_K runs one token at a time */
         if (q5tr < 0) q5tr = !(getenv("IE_Q5K_TR") && getenv("IE_Q5K_TR")[0] == '0');
-        if (T > 1u && T <= 16u && o->kind == OP_GEMV_Q5K && b->m->arch != ARCH_FLINT && q5tr && b->has_q5ktr && !mk.rec && !NW) {
+        if (T > 1u && T <= 16u && o->kind == OP_GEMV_Q5K && b->m->arch != ARCH_FLINT && q5tr && b->has_q5ktr &&
+            (mk_ok_k(K_GEMV_Q5K_TR16) || mk_ok_k(K_GEMV_Q5K_TR8)) && !NW) {
           u32 xs = g->bufs[o->a].stride, ys = g->bufs[o->b].stride, rs = o->res >= 0 ? g->bufs[o->res].stride : 0u;
-          void *ta[] = {&w0, &w1, &A, &B, &rows, &nb, &T, &bias, &R, &xs, &ys, &rs};
           const u32 g16 = (rows + 8u * tr_rows() - 1u) / (8u * tr_rows());
-          launch(b, T <= 4u ? K_GEMV_Q5K_TR4 : T <= 8u ? K_GEMV_Q5K_TR8 : K_GEMV_Q5K_TR16, g16 >= 253u && g16 <= 256u ? 257u : g16, ta);
+          const u32 step = mk_ok_k(K_GEMV_Q5K_TR16) ? 16u : 8u;
+          for (u32 t0 = 0; t0 < T; t0 += step) {
+            u32 tn = T - t0 < step ? T - t0 : step;
+            void *At = (void *)((uint8_t *)A + (size_t)t0 * xs), *Bt = (void *)((uint8_t *)B + (size_t)t0 * ys);
+            void *Rt = R ? (void *)((uint8_t *)R + (size_t)t0 * rs) : NULL;
+            void *ta[] = {&w0, &w1, &At, &Bt, &rows, &nb, &tn, &bias, &Rt, &xs, &ys, &rs};
+            launch(b, tn <= 4u ? K_GEMV_Q5K_TR4 : tn <= 8u ? K_GEMV_Q5K_TR8 : K_GEMV_Q5K_TR16,
+                   g16 >= 253u && g16 <= 256u ? 257u : g16, ta);
+          }
           break;
         }
         if (T > 1u) { /* all tokens: ie_gemm_kx (WMMA, GK_R x GK_T per workgroup) or ie_gexp_t */
@@ -6136,7 +6162,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
       }
       case OP_SWIGLU: {
         u32 as = g->bufs[o->a].stride, qs = o->qo >= 0 ? g->bufs[o->qo].stride : 0u;
-        u32 n_arg = (o->dead_b && Q && !mk.rec && deadb_on()) ? (n | 0x80000000u) : n;
+        u32 n_arg = (o->dead_b && Q && deadb_on()) ? (n | 0x80000000u) : n;
         float cl = o->clamp;
         void *args[] = {&A, &B, &n_arg, &Q, &as, &qs, &cl};
         const int use_saluki_sw = b->k[K_SALUKI_SWIGLU_V4] && !mk.rec && T >= 17u && n > 0u && (n & 31u) == 0u &&
@@ -6291,7 +6317,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
         u32 rw = wfrom == 0;
         if (T <= 8u || (wfrom == 0u && T <= b->vmax)) { /* decode and verify: one kernel, the norm fused */
           void *trp = b->tr_on ? (void *)b->tr_dev : NULL;
-          void *Bout = (o->dead_b && Q && !mk.rec && deadb_on()) ? NULL : B;
+          void *Bout = (o->dead_b && Q && deadb_on()) ? NULL : B;
           void *lrec = b->lazy_mask ? (void *)b->lazy_rec : NULL;
           u32 lmask = b->lazy_mask, r_idx = L->sti;
           uint64_t lrls = b->lazy_rls;
@@ -6310,7 +6336,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             launch(b, saluki_gdn ? K_SALUKI_GDN1P : saluki_gdn_tr ? K_SALUKI_GDN1P_TR : K_GDN1P, nv, a1);
           }
           else {
-            a1[23] = NULL; /* ie_gdn1: no tree argument */
+            trp = NULL; /* ie_gdn1: no tree argument */
             launch(b, K_GDN1, nv, a1);
           }
           if (!rw) {
@@ -6569,7 +6595,7 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             const u32 wskip = wbeg >= 256u ? wbeg / IE_ATL_CH - 1u : 0u;
             const u32 kspan0 = b->tr_on ? (u32)b->tr_tab[IE_TR_KEND] : Tl;
             void *trp = b->tr_on ? (void *)b->tr_dev : NULL;
-            const int can_fd = (b->kvq8 || (b->kvq4 && !trp)) && b->has_long_fd && hd == 256u && !wbeg && !mk.rec && atl_fd_on();
+            const int can_fd = (b->kvq8 || (b->kvq4 && !trp)) && b->has_long_fd && hd == 256u && !wbeg && atl_fd_on();
             u32 fd_sch = can_fd ? atl_fd_ch(p0) : 0u;
             int use_fd = can_fd;
             if (use_fd) {
@@ -9456,10 +9482,8 @@ static void run_ops(gpu_backend *b, uint32_t i0, uint32_t i1, const u32 *toks, u
     for (uint32_t j = i0; j < i1; j++)
       if (g->ops[j].kind == OP_GDN) ngdn++;
     if (ngdn > 0u) {
-      static int gp_env = -1;
-      if (gp_env < 0) gp_env = !(getenv("IE_GDN1P") && getenv("IE_GDN1P")[0] == '0');
-      const int use_1p = b->m->arch != ARCH_FLINT && (gp_env || b->tr_on) && b->has_gdn1p &&
-                         T >= 2u && T <= 16u && (T <= 8u || (wfrom == 0u && T <= b->vmax)) && !mk.rec;
+      const int use_1p = b->m->arch != ARCH_FLINT && (T <= 8u || (wfrom == 0u && T <= b->vmax)) &&
+                         (!b->tr_on || (b->has_gdn1p && T >= 2u && T <= 16u && !mk.rec));
       if (use_1p && ngdn == b->m->n_rec) lazy_in_1p = 1;
       else gpu_flush_gdn_replay(b);
     }
@@ -9904,7 +9928,8 @@ static uint32_t gpu_step(backend *bk, uint32_t tok, uint32_t pos, float *logits,
   tr_run("decode", pos, 1);
   mk.set = b->flint ? (gq_use(b, pos) ? MKSET_FLINTL : MKSET_FLINT)
                     : m->arch == ARCH_INKLING2 ? MKSET_INKLING : MKSET_DECODE;
-  mk.rec = mk.on && !mk.off[mk.set] && !b->kvq8 && !b->kvq4 && b->kvb == 2u && !b->kvrot && !b->base.ext_rows;
+  mk.rec = mk.on && !mk.off[mk.set] && !b->base.ext_rows &&
+           (m->arch != ARCH_INKLING2 || (!b->kvq8 && !b->kvq4 && b->kvb == 2u && !b->kvrot));
   fl_cnt = 0;
   b->in_step = 1;
   run_ops(b, 0, g->n_main, &tok, 1, pos, 0); /* state: slot -> slot */
@@ -10834,8 +10859,9 @@ static void gpu_run(backend *bk, int sec, const uint32_t *toks, uint32_t T, uint
     mk.rec = mk.on && mk_kv_ok && !mk.off[mk.set] && mk.mtp && !sec && !(last_only && T > 1u) && T <= 16u &&
              !b->base.ext_rows && (mk.mtp == 1 || mk.mtp == 3);
   } else {
-    mk.rec = mk.on && mk_kv_ok && !mk.off[MKSET_MTP] && mk.mtp && !(last_only && T > 1u) && (mk.mtp == 1 || (mk.mtp == 2) == (sec != 0));
-    mk.set = MKSET_MTP;
+    mk.set = T == 1u ? MKSET_DECODE : MKSET_MTP;
+    mk.rec = mk.on && !mk.off[mk.set] && mk.mtp && !(last_only && T > 1u) && T <= mk.tmax && !b->base.tree_par &&
+             !b->base.ext_rows && (mk.mtp == 1 || (mk.mtp == 2) == (sec != 0));
   }
   /* A verify run whose rows the caller samples from the top K (backend.h sample_k): the top K is taken right behind the
    * model's output matrix and read back in the one wait that ends this run, and the argmax of each row is not computed. */
