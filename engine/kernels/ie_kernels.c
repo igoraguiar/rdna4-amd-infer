@@ -4715,6 +4715,8 @@ KERNEL ie_attn_long_e(const G float *q, const G kvt *kc, const G kvt *vc, G floa
 #include "ie_attn_long128.inc" /* the same for heads of 128 (Qwen3) */
 #include "ie_attn_long_mp_q8.inc" /* single-KV-pass multi-pair-group Q8 long attention (npg = 2 .. 3) */
 #include "ie_attn_long_mp_q4.inc" /* single-KV-pass multi-pair-group Q4/Q5 long attention (npg = 2 .. 3) */
+#include "ie_attn_long_fd_q8.inc" /* Flash-Decoding persistent-split Q8 long attention (T = 1 .. 16) */
+#include "ie_attn_long_fd_q4.inc" /* Flash-Decoding persistent-split Q4/Q5 long attention (T = 1 .. 16) */
 #endif
 
 /* ----------------------------------------------------------------- qwen35 */

@@ -298,6 +298,8 @@ def main():
     ap.add_argument("--pgloop", action="store_true", help="ie_attn_long: every pair group in one workgroup per split")
     ap.add_argument("--early", action="store_true", help="time ie_attn_long_e (the V loads first) instead of ie_attn_long")
     ap.add_argument("--mp", action="store_true", help="use ie_attn_long_mp for quantized chunks with 2 or 3 pair groups")
+    ap.add_argument("--fd", action="store_true", help="use ie_attn_long_fd (Flash-Decoding persistent-split quantized attention)")
+    ap.add_argument("--sch", type=int, default=0, help="override split size sch (multiple of 128) for --fd (0: auto schedule)")
     ap.add_argument("--engkv", type=int, default=0, help="time with K/V arrays mapped as the engine's growing cache "
                     "for a context of this many positions (4096-position steps over all arrays)")
     ap.add_argument("--chunk", type=int, default=4, help="--engkv: MiB per physical chunk (IE_KV_CHUNK_MB)")
@@ -307,6 +309,8 @@ def main():
     a = ap.parse_args()
     if a.mp and ((not a.q8 and not a.q4 and not a.q5) or a.early or a.pgloop or "long" not in a.kernels.split(",")):
         ap.error("--mp requires --q8, --q4, or --q5 and the default long-kernel launch geometry")
+    if a.fd and ((not a.q8 and not a.q4 and not a.q5) or a.early or a.pgloop or a.mp or "long" not in a.kernels.split(",")):
+        ap.error("--fd requires --q8, --q4, or --q5 (mutually exclusive with --mp/--early/--pgloop)")
     if a.check_tree and (not a.q8 or a.q4 or a.q5 or a.pgloop or "long" not in a.kernels.split(",")):
         ap.error("--check-tree requires --q8 and the long kernel")
     global KSCALE
@@ -326,7 +330,7 @@ def main():
     hog = [Buf(256 << 20, fill=0) for _ in range(int(a.hog * 1e9) // (256 << 20))]  # noqa: F841 (kept alive)
     if hog:
         print("hog: %.2f GB allocated before the KV" % (len(hog) * (256 << 20) / 1e9))
-    for nm in ("ie_attn_long", "ie_attn_long_mp", "ie_attn_kv"):
+    for nm in ("ie_attn_long", "ie_attn_long_mp", "ie_attn_long_fd", "ie_attn_kv"):
         f = C.c_void_p()
         if H.hipModuleGetFunction(C.byref(f), mod.mod, nm.encode()) == 0:
             mod.fn[nm] = f
@@ -448,6 +452,26 @@ def run_case(a, mod, pos, T):
         need(gcnt, (tok0 + T_) * n_head * gmax * 4, "long gcount")
         if a.oq:
             need(oqb["long"], (tok0 + T_ - 1) * oqst + 40 * nbq, "long oq")
+        if a.fd:
+            def fd_sch(p):
+                if a.sch:
+                    return a.sch
+                if p < 8192:
+                    return 256
+                if p < 16384:
+                    return 512
+                if p < 65536:
+                    return 1024
+                return 2048
+            sch = fd_sch(p0)
+            smx_fd = (ke - 1) // sch + 1
+            npg_blk = (npg_ + 2) // 3
+            need(part_new, (tok0 + T_ - 1) * pst_new * 4 + n_head * smx_fd * AL_PSZ * 4, "long fd part")
+            ar = Args((qb, tok0 * qst), kcb, vcb, (part_new, tok0 * pst_new * 4), (outb, tok0 * ost), p0, n_head, n_kv,
+                      T_, npg_, sch, (cnt, tok0 * n_head * 4), (oqb["long"], tok0 * oqst) if a.oq else None,
+                      (gb, gtoff + tok0 * gst) if a.gate else None, gstride, qst, ost, oqst, gst, pst_new, tree)
+            launch(mod, "ie_attn_long_fd", n_kv * smx_fd * npg_blk, 1, ar, stream)
+            return
         # --pgloop: one workgroup per split and KV head does every pair group (npg with bit 15 set)
         npga, nwgp = (npg_ | 0x8000, 1) if a.pgloop and npg_ > 1 else (npg_, npg_)
         ar = Args((qb, tok0 * qst), kcb, vcb, (part_new, tok0 * pst_new * 4), (outb, tok0 * ost), p0, n_head, n_kv, T_, npga,

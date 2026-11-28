@@ -304,7 +304,7 @@ enum { K_EMBED_Q4, K_EMBED_F32, K_RMSNORM, K_QUANT, K_GEMV_Q4, K_GEMV_Q8, K_GEMV
        K_GDN_PREP_RING, K_GDN_WY_WMMA, K_GDN_SEQ_WMMA_GNORM,
        K_RMSNORM_MT, K_MTP_PRENORM_Q8,
        K_GEMV_RAW_Q2K_TR16, K_GEMV_RAW_IQ2XXS_TR16, K_GEMV_RAW_IQ2XS_TR16, K_GEMV_RAW_IQ3XXS_TR16, K_GEMV_RAW_IQ1S_TR16, K_GEMV_RAW_IQ2S_TR16, K_GEMV_RAW_IQ1M_TR16, K_GEMV_RAW_IQ3S_TR16,
-       K_GEMV_RAW_TR16_M, K_GEMV_RAW_SWIGLU_TR16, K_ATTN_LONG_MP, K_Q_SCALE_F16, K_GEMV_Q4K_SWIGLU,
+       K_GEMV_RAW_TR16_M, K_GEMV_RAW_SWIGLU_TR16, K_ATTN_LONG_MP, K_ATTN_LONG_FD, K_Q_SCALE_F16, K_GEMV_Q4K_SWIGLU,
        K_GEMV_IQ4NL, K_GEMV_IQ4NL_TR, K_GEXP_RAW, K_GEXP_RAW_T, K_GEMM_RQ_EXP_IQ3XXS, K_ADD_T, K_KV_T,
        K_VCLIP, K_ATTN_RES, K_LOOP_GATE, K_SCONV, K_SCONV_RING, K_REL_ATTN, K_REL_ATTN_PF, K_SITU, K_LOGIT_CAP, K_GEMM_A5, K_Q8_F16N, K_GEMV_SWIGLU1, K_GEMV_MULTI1,
        K_SALUKI_LORA_B, K_SALUKI_IQ2XXS_TR8, K_SALUKI_ATTN_LONG_MP, K_SALUKI_IQ1S_Q8_TR8, K_SALUKI_GDN1P,
@@ -430,7 +430,7 @@ static const char *kname[K_N] = {"ie_embed_q4", "ie_embed_f32", "ie_rmsnorm", "i
                "ie_gdn_prep_ring", "ie_gdn_wy_wmma", "ie_gdn_seq_wmma_gnorm",
                "ie_rmsnorm_mt", "ie_mtp_prenorm_q8",
                "ie_gemv_raw_q2k_tr16", "ie_gemv_raw_iq2xxs_tr16", "ie_gemv_raw_iq2xs_tr16", "ie_gemv_raw_iq3xxs_tr16", "ie_gemv_raw_iq1s_tr16", "ie_gemv_raw_iq2s_tr16", "ie_gemv_raw_iq1m_tr16", "ie_gemv_raw_iq3s_tr16",
-               "ie_gemv_raw_tr16_m", "ie_gemv_raw_swiglu_tr16", "ie_attn_long_mp", "ie_q_scale_f16", "ie_gemv_q4k_swiglu",
+               "ie_gemv_raw_tr16_m", "ie_gemv_raw_swiglu_tr16", "ie_attn_long_mp", "ie_attn_long_fd", "ie_q_scale_f16", "ie_gemv_q4k_swiglu",
                "ie_gemv_iq4nlq8", "ie_gemv_iq4nlq8_tr", "ie_gexp_raw", "ie_gexp_raw_t", "ie_gemm_rq_exp_iq3xxs",
                "ie_add_t", "ie_kv_store_t", "ie_vclip", "ie_attn_res", "ie_loop_gate", "ie_sconv",
                "ie_sconv_ring_store", "ie_rel_attn", "ie_rel_attn_pf", "ie_situ", "ie_logit_cap", "ie_gemm_a5", "ie_q8_f16n", "ie_gemv_swiglu1", "ie_gemv_multi1",
@@ -742,6 +742,7 @@ typedef struct {
   int has_split_tp;        /* the code object has ie_attn_split_tp (ie_attn_split_t with early loads) */
   int has_long_e;          /* and ie_attn_long_e (the same with the V loads first) */
   int has_long_mp;         /* and ie_attn_long_mp (single-KV-pass multi-pair-group Q8 long attention) */
+  int has_long_fd;         /* and ie_attn_long_fd (Flash-Decoding persistent-split quantized long attention) */
   int kv_only;             /* sec == 4: run only the MTP KV-write prefix (skipping wq + q-heads + post-KV ops) */
   int has_topk_fast;       /* the code object has ie_topk_max and ie_topk_sel */
   int has_pl;              /* the code object has ie_attn_pl (prompt-chunk attention at long positions) */
@@ -2598,6 +2599,10 @@ backend *gpu_open(const model *m, const graph *g, const char *hsaco) {
       b->has_long_mp = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
     }
+    if (i == K_ATTN_LONG_FD) { /* optional: Flash-Decoding persistent-split quantized long attention */
+      b->has_long_fd = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
+      continue;
+    }
     if (i == K_GEMV_RAW_TR8_M) { /* optional: without it every raw GEMV has its own launch */
       b->has_tr8m = H.ModuleGetFunction(&b->k[i], b->mod, kname[i]) == 0;
       continue;
@@ -4117,6 +4122,20 @@ static int atl_mp_on(void) {
   static int on = -1;
   if (on < 0) on = !(getenv("IE_ATTN_LONG_MP") && getenv("IE_ATTN_LONG_MP")[0] == '0');
   return on;
+}
+static int atl_fd_on(void) {
+  static int on = -1;
+  if (on < 0) on = !(getenv("IE_ATTN_FD") && getenv("IE_ATTN_FD")[0] == '0');
+  return on;
+}
+static u32 atl_fd_ch(u32 pos) {
+  static int ch_env = -1;
+  if (ch_env < 0) ch_env = getenv("IE_ATTN_FD_CH") ? atoi(getenv("IE_ATTN_FD_CH")) : 0;
+  if (ch_env >= 128 && (ch_env & 127) == 0) return (u32)ch_env;
+  if (pos < 8192u) return 256u;
+  if (pos < 16384u) return 512u;
+  if (pos < 65536u) return 1024u;
+  return 2048u;
 }
 static int mtp_kv_fast_on(void) {
   static int on = -1;
@@ -6549,6 +6568,51 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             const u32 wbeg = (o->layer == (int)m->n_layer && hd == 256u && mwin > 0 && p0 > 4096u && p0 > 64u + (u32)mwin) ? p0 - (u32)mwin : 0u;
             const u32 wskip = wbeg >= 256u ? wbeg / IE_ATL_CH - 1u : 0u;
             const u32 kspan0 = b->tr_on ? (u32)b->tr_tab[IE_TR_KEND] : Tl;
+            void *trp = b->tr_on ? (void *)b->tr_dev : NULL;
+            const int can_fd = (b->kvq8 || (b->kvq4 && !trp)) && b->has_long_fd && hd == 256u && !wbeg && !mk.rec && atl_fd_on();
+            u32 fd_sch = can_fd ? atl_fd_ch(p0) : 0u;
+            int use_fd = can_fd;
+            if (use_fd) {
+              if (b->tr_on) {
+                if (atl_fd_ch(p0 + kspan0 - 1u) != fd_sch) use_fd = 0;
+              } else {
+                while (Tl > 1u && atl_fd_ch(p0 + Tl - 1u) != fd_sch) Tl--;
+              }
+            }
+            if (use_fd) {
+              const u32 kspan_fd = b->tr_on ? (u32)b->tr_tab[IE_TR_KEND] : Tl;
+              const u32 smx_fd = (p0 + kspan_fd - 1u) / fd_sch + 1u;
+              if (use_atp && b->at_lpack) {
+                pst = nhd * smx_fd * IE_ATL_PSZ;
+                const size_t fit = area / pst;
+                tmx = fit < b->at_tmax ? (u32)fit : b->at_tmax;
+              }
+              if (Tl > tmx) Tl = tmx;
+              const u32 kspan = b->tr_on ? (u32)b->tr_tab[IE_TR_KEND] : Tl;
+              const u32 smx = (p0 + kspan - 1u) / fd_sch + 1u;
+              u32 npg_fd = (grp * Tl + 15u) / 16u;
+              const u32 npg_blk = (npg_fd + 2u) / 3u;
+              if (!Tl || !kspan || p0 + kspan > g->n_ctx || (use_atp && ((size_t)nhd * smx * IE_ATL_PSZ > pst || (size_t)pst * Tl > area)))
+                ie_die("ie_attn_long_fd: positions %u .. %u, %u tokens: beyond the context (%u) or the part area", p0, p0 + kspan - 1u, Tl, g->n_ctx);
+              void *GL = ogt ? (T == 1u ? GT : b->arena + g->bufs[o->gt].off + o->gtoff) : NULL;
+              if (GL) GL = (char *)GL + (size_t)s * gst;
+              void *QL = (char *)A + (size_t)s * qst, *OL = (skip_att_b && hd == 256u) ? NULL : (char *)B + (size_t)s * ost, *OQ = Q ? (char *)Q + (size_t)s * oqst : NULL;
+              void *PL = use_atp ? (void *)b->at_part : C;
+              void *CL = b->at_count + (size_t)s * nhd;
+              if (b->tr_on && (s || Tl != T)) ie_die("a tree verify in more than one ie_attn_long_fd launch");
+              void *fargs[] = {&QL, &kcl, &vcl, &PL, &OL, &p0, &nhv, &nkvv, &Tl, &npg_fd, &fd_sch, &CL, &OQ, &GL, &gsv, &qst, &ost, &oqst, &gst, &pst, &trp};
+              const u32 nwg_fd = nkv * smx * npg_blk;
+              {
+                static int dn_fd = -1;
+                if (dn_fd < 0) dn_fd = getenv("IE_DBG_ATL") ? atoi(getenv("IE_DBG_ATL")) : 0;
+                if (dn_fd > 0) {
+                  dn_fd--;
+                  fprintf(stderr, "atl_fd: p0 %u Tl %u npg %u sch %u smx %u nwg %u nh %u nkv %u pst %u\n", p0, Tl, npg_fd, fd_sch, smx, nwg_fd, nhv, nkvv, pst);
+                }
+              }
+              launch(b, K_ATTN_LONG_FD, nwg_fd, fargs);
+              continue;
+            }
             if (use_atp && b->at_lpack) { /* the stride of these positions' splits and groups (at most at_lstride) */
               const u32 sm = (p0 + kspan0 - 1u) / IE_ATL_CH + 1u - wskip;
               pst = nhd * (sm + (sm + IE_ATL_G - 1u) / IE_ATL_G) * IE_ATL_PSZ;
@@ -6569,7 +6633,6 @@ static void launch_op(gpu_backend *b, uint32_t i, u32 t, u32 tok, u32 pos, u32 T
             void *PL = use_atp ? (void *)b->at_part : C;
             void *CL = b->at_count + (size_t)s * nhd;
             void *GC = b->at_gcount + (size_t)s * nhd * b->at_gmax;
-            void *trp = b->tr_on ? (void *)b->tr_dev : NULL;
             if (b->tr_on && (s || Tl != T)) ie_die("a tree verify in more than one ie_attn_long launch");
             void *args[] = {&QL, &kcl, &vcl, &PL, &OL, &p0, &nhv, &nkvv, &Tl, &npg_arg, &CL, &GC, &gmx, &OQ, &GL, &gsv, &qst, &ost, &oqst, &gst, &pst, &trp};
             static int saluki_mp_min = -1;
