@@ -2,15 +2,16 @@
 
 ## Resume here
 
-Use the `gfx1100-qwen38-poc` branch. The research baseline is `dedc80f` and the latest engine change at that baseline
-is `5c09439`. Start with **grouped verification attention for rotated Q5_1 KV**. It targets the largest measured cost
-in the Kvark-Sparkle Q5_K_M configuration used for long reasoning (`--ctx 163840`, typically
-`--reasoning-budget 98304`). The benchmark and the implementation sequence are below.
+Use the `gfx1100-qwen38-poc` branch. The latest engine change is `a91529a` (after research baseline `dedc80f`).
+Experiment 1 (**grouped verification attention + factored single-plane WMMA for Q5_1 and Q4 KV**) is complete and
+verified on the RX 7900 XTX. Start next with **Experiment 2: sampled proposals for DFlash2 and the linear MTP path**
+(see [Prioritized experiments](#prioritized-experiments)).
 
 This supersedes the [previous KV handoff](2026-11-27-16-02-56-gfx1100-q5-kv-exact-mtp-vram-warning.md) as the starting
 point. That file has the detailed implementation history and the established regression commands. The fork
-comparison and capacity measurements in this version describe the research baseline. The proposed optimizations
-are future implementation work.
+comparison and capacity measurements in the sections below describe the research baseline (`dedc80f`); the
+[Q4/Q5 multi-pair follow-up](#follow-up-on-q4q5-multi-pair-verification-and-factored-wmma) records the `a91529a`
+measurements on the same prompts.
 
 | Completed in the engine | Commit |
 |---|---|
@@ -18,6 +19,7 @@ are future implementation work.
 | Fast prompt attention for rotated Q4 and Q5_1 KV | `e3e6daa` |
 | Kernel-module ABI checks | `7738735` |
 | Native gfx11 WMMA for quantized decode at head dimension 256, including Q8 multi-pair verification | `5c09439` |
+| Single-KV-pass multi-pair verification (`ie_attn_long_mp`) and factored single-plane WMMA for Q4 and Q5_1 KV | `a91529a` |
 
 Run from the checkout root to build the main binaries, FP16 module, and all three quantized modules in one command.
 
@@ -133,20 +135,66 @@ verify time, and VRAM at the same filled depth.
   `IE_DFLASH_N=4 IE_DFLASH_AUTO=0 IE_DFLASH_TREE=0 IE_DFLASH_PMIN=0 IE_LOOKUP=0`. Use the Kvark profile above
   and the same sampling for the production-relevant Q5 baseline.
 
+## Follow-up on Q4/Q5 multi-pair verification and factored WMMA (`a91529a`)
+
+Experiment 1 is implemented for both **Q5_1** and **Q4** KV caches at head dimension 256 in
+[ie_attn_long_q4.inc](../engine/kernels/ie_attn_long_q4.inc) and
+[ie_attn_long_mp_q4.inc](../engine/kernels/ie_attn_long_mp_q4.inc), wired into
+[ie_kernels.c](../engine/kernels/ie_kernels.c), [hip.c](../engine/src/hip.c), and
+[attn_long_bench.py](../engine/tools/attn_long_bench.py) (`--mp` now accepts `--q4` and `--q5`).
+
+- **Factored single-plane affine `(q, d, m)` WMMA (`ie_attn_long` and `ie_attn_long_mp`)**: Unpacks unsigned 4-bit
+  and 5-bit integers `q in [0, 31]` directly to exact FP16 (`(0x6400 | q) - 1024.0h`), cutting WMMAs from 96 to 64
+  per split and halving V^T LDS scratch (2 planes → 1). In `K Q^T`, `d` and `m * sum(Q_blk)` are applied in FP32
+  per 32-dim block (with fixed binary-tree `qsum` so `ie_attn_long` and `ie_attn_long_mp` stay bitwise identical).
+  In `P V`, per-key `vd` uses power-of-2 wave-exponent scaling and the scalar bias `sum P * vm` accumulates per pair
+  across `kt = 0..7` and is added once when writing split partials. Preserves `AL_VZQ` (`q = d = m = 0` on masked
+  boundary keys), native gfx11 WMMA row mapping (`al_acc_row`), and the rotated `ie_attn_unrot` epilogue.
+- **Multi-pair-group kernel (`ie_attn_long_mp`, `npg = 2..3`)**: Streams Q in two 128-dim halves (`blocks 0..3`,
+  `4..7`) into `mp_lds` so each K block is unpacked/permuted once across all active pair groups, and pipelines V
+  through a 2-pass 16×16 LDS transpose while leaving `vd`/`vm` in LDS until pre-WMMA. Linear Q4/Q5 dispatch is
+  enabled in `hip.c` (`b->kvq4 && !trp`), with Q8 Saluki multi-pair paths explicitly gated on `b->kvq8`.
+- **Resources (gfx1100)**:
+  - `ie_kernels_q5.hsaco`: `ie_attn_long` 19,008 B LDS / 153 VGPR / 0 scratch / 0 spills (4 WGs/WGP);
+    `ie_attn_long_mp` 32,448 B LDS / 192 VGPR / 0 scratch / 0 spills (**4 WGs/WGP**).
+  - `ie_kernels_q4.hsaco`: `ie_attn_long` 19,008 B LDS / 145 VGPR / 0 scratch / 0 spills (4 WGs/WGP);
+    `ie_attn_long_mp` 32,448 B LDS / 190 VGPR / 0 scratch / 0 spills (**4 WGs/WGP**).
+  - gfx1201 cross-build: `ie_attn_long_mp` 32,448 B LDS / 150 VGPR (Q5) and 148 VGPR (Q4), 0 spills.
+
+Fixed-input kernel timings (`attn_long_bench.py`, RX 7900 XTX):
+
+| Format & case | Baseline (µs/layer) | `a91529a` (µs/layer) | Change |
+|---|---:|---:|---:|
+| Q5_1, 32K, `T=1`, gate+oq | 235.0 | **173.1** | -26.3% |
+| Q4, 32K, `T=1`, gate+oq | 193.0 | **133.2** | -31.0% |
+| Q5_1, 32K, `T=6`, gate+oq (`--mp`) | 563.0 (533.7 re-meas.) | **325.5** | -42.2% (faster than Q8's 332.8) |
+| Q4, 32K, `T=6`, gate+oq (`--mp`) | 521.0 (500.8 re-meas.) | **308.6** | -40.8% |
+| Q5_1, 32K, `T=6`, rotated (no gate/oq) | 541.6 | **298.2** | -44.9% |
+| Q5_1, 64K, `T=6`, rotated (no gate/oq) | 1,058.8 | **594.8** | -43.8% |
+| Q5_1, 163K, `T=6`, rotated (no gate/oq) | 2,547.7 | **1,383.2** | -45.7% |
+
+Server generation on the exact cached prompts from `prompts.json` (`IE_KV_Q5=1 IE_KV_ROT=1`, `--chunk 512 --draft 5 --no-cache`, temp 1, seed 1234, 512 output tokens, thinking on):
+
+| Model & prompt depth | Verify ms/step (before → after) | Generation tok/s (before → after) | Tokens/step (before → after) |
+|---|---:|---:|---:|
+| Qwen3.8-27B Q4_K_XL, 32,119 | — → **31.66 ms** | 56.0 → **65.0 tok/s** (+16.1%) | 1.99 → 2.19 |
+| Kvark-Sparkle Q5_K_M (`IE_EMBED_HOST=1`), 32,119 | 34.56 → **32.91 ms** (-4.8%) | 55.3 → **60.9 tok/s** (+10.1%) | 2.02 → 2.12 |
+| Kvark-Sparkle Q5_K_M (`IE_EMBED_HOST=1`), 63,851 | 39.56 → **35.58 ms** (-10.1%) | 51.4 → **54.0 tok/s** (+5.1%) | 2.13 → 2.02 |
+| Kvark-Sparkle Q5_K_M (`IE_EMBED_HOST=1`), 162,892 | 56.10 → **46.39 ms** (-17.3%) | 31.6 → **35.4 tok/s** (+12.0%) | 1.83 → 1.71 |
+
+Verification:
+- Direct bitwise checks (`attn_long_bench.py --mp --check --pos 15,127,128,1022,3001 --T 2,3,4,6,8 --dist peaked`,
+  both `--gate --oq` and without): all `T=1` and split-chunk comparisons `bitwise equal: True` for Q5_1, Q4, and Q8
+  (including `--check-tree` on Q8). Float64 relative error dropped ~4× (e.g., `1.65e-5` → `3.90e-6` at `pos=3001, T=8`).
+- `make -C engine gfx1100-check`: `validation passed`.
+- Paired greedy `--draft 0` vs `--draft 5` (`Qwen3.8-27B-UD-Q4_K_XL`, `IE_KV_ROT=1 IE_ATTN_LONG_MIN=1`, 4K coding
+  prompt + chat prompts): **6/6 byte-identical** for rotated Q5_1 and **4/4 byte-identical** for rotated Q4, with
+  `atl_mp:` dispatch confirmed via `IE_DBG_ATL=10`.
+
 ## Prioritized experiments
 
-1. **Reuse K and V across verify tokens with rotated Q5_1.** Start with a linear verify batch and the
-   Q8 multi-pair kernel's shared tile. The gfx1100 32K, six-token microbenchmark measured **563 µs/layer for
-   Q5**, **521 µs for Q4**, and **346 µs for Q8 multi-pair** with gate and output quantization enabled in
-   the harness. These are isolated kernel measurements. Start with Q5 and extend to Q4 if the layout
-   works for both. Inspect VGPRs, scratch and workgroups per WGP. Preserve affine dequantization and the
-   native WMMA row mapping. Keep masked V lanes zero for each causal prefix and keep the rotated output epilogue.
-   Run the direct attention check at aligned and unaligned positions with peaked logits and split batches.
-   Check bitwise equivalence to single-token launches and paired greedy `--draft 0` and `--draft 5` results.
-   Compare fixed-input kernel timing and actual server generation at 32K, 64K and near 163K.
-   [Host dispatch](../engine/src/hip.c) · [Q8 multi-pair kernel](../engine/kernels/ie_attn_long_mp_q8.inc) ·
-   [Existing benchmark and regression commands](2026-11-27-16-02-56-gfx1100-q5-kv-exact-mtp-vram-warning.md#follow-up-on-quantized-decode) ·
-   [Fork grouped attention](https://github.com/vansh-visariya/rx7900-xtx/commit/cf93bf5fb69f45b24fc36da02ddefbd68b9ef540)
+1. ~~**Reuse K and V across verify tokens with rotated Q5_1.**~~ **Done (`a91529a`).** Implemented for both Q5_1 and
+   Q4 along with factored single-plane `(q, d, m)` WMMA; see the follow-up section above.
 2. **Bring sampled proposals to DFlash2 and the linear MTP path.** The existing MTP tree can store a
    stochastic proposal distribution. The DFlash2 selector and linear MTP currently produce deterministic
    proposals. Have `df_draft` sample from the scores conditioned on the chosen predecessor, including the
