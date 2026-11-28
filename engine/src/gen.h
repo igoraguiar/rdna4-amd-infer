@@ -44,7 +44,38 @@ typedef struct {
   uint32_t vocab;                  /* upper bound on valid candidate ids (0: 0xFFFFFFFFu sentinel only) */
   uint32_t reasoning_end_plus_one, reasoning_left; /* active only while a budgeted reasoning block is open */
   int reasoning_limited;
+  int spec_accept;   /* 0: auto/env (default block), 1: exact, 2: rejection, 3: block */
+  float draft_top_p; /* <= 0 or > 1: auto/env (default 1.0); otherwise draft nucleus cap in (0, 1] */
 } sampler;
+
+enum {
+  IE_QDIST_MAX = 64,
+  SPEC_ACCEPT_AUTO = 0,
+  SPEC_ACCEPT_EXACT = 1,
+  SPEC_ACCEPT_REJECTION = 2,
+  SPEC_ACCEPT_BLOCK = 3
+};
+
+typedef struct {
+  uint8_t n; /* 0: deterministic point-mass on the drafted token; > 0: exact sparse q[0..n-1] */
+  uint32_t id[IE_QDIST_MAX];
+  double q[IE_QDIST_MAX];
+} spec_qdist;
+
+/* Build exact sparse draft distribution qd from K (possibly unsorted) scores and token ids,
+ * applying sp->temp, top_k = min(sample_k(sp, V), K, IE_QDIST_MAX), and eff_top_p = min(sp->top_p, draft_top_p). */
+void spec_qdist_from_scores(const sampler *sp, uint32_t V, float draft_top_p, const float *scores, const uint32_t *ids,
+                            uint32_t K, spec_qdist *qd);
+/* Sample an index in [0, qd->n) from qd->q using xorshift64* state *rng. */
+uint32_t spec_qdist_draw(const spec_qdist *qd, uint64_t *rng);
+/* Exact verification of a draft chain drafts[0..nd-1] with per-position proposal distributions qnode[0..nd-1].
+ * mode: SPEC_ACCEPT_EXACT, SPEC_ACCEPT_REJECTION (tokenwise Leviathan), or SPEC_ACCEPT_BLOCK (Sun et al. 2024 Alg. 2).
+ * Commits accepted drafts + bonus token to sp (DRY + reasoning budget), stops on EOS/stops/rem_tokens, writes
+ * emitted tokens to a_out[0..k], and returns k (number of accepted drafts, 0..nd). */
+uint32_t spec_verify_chain(sampler *sp, uint32_t V, int mode, uint32_t nd, const uint32_t *drafts,
+                           const spec_qdist *qnode, float *cv, uint32_t *ci, uint32_t KS, int cands, const float *lg,
+                           uint32_t lg_stride, uint32_t *a_out, const int64_t *stops, uint32_t n_stops, int64_t eos,
+                           int stop, uint32_t rem_tokens);
 
 /* Perplexity: the sum of -log p(next prompt token) at positions >= first. With ksave (ie-run --kld-save) each scored
  * position's log probabilities (vocab floats) go to that file; with kbase (--kld) they are read back as the reference
@@ -120,6 +151,8 @@ typedef struct {
   uint32_t max_new; /* the most output tokens (>= 1) */
   uint32_t draft;   /* 0: no MTP; 1 .. 7: drafts per step (GPU, the graph built with the MTP head) */
   float pmin;       /* --draft-pmin */
+  int spec_accept;  /* SPEC_ACCEPT_* (0: auto/env) */
+  float draft_top_p;/* --spec-draft-top-p (0: auto/env) */
   float dry_mult, dry_base; /* the loop penalty (sampler.dry_*); dry_mult 0: off */
   uint32_t dry_allowed;
   int64_t dry_reset;        /* </think>, or -1 */

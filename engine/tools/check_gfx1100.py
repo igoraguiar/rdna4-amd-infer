@@ -55,6 +55,7 @@ def check_kernel_abi(model):
 
 def tiny_checks():
     wmma_checks()
+    print(run([BUILD / "spec_rej_test"], "spec-rej"), end="", flush=True)
     run(["python3", "tools/make_tiny_gguf.py", BUILD], "fixtures")
     check_kernel_abi(BUILD / "tiny-qwen2.gguf")
     run(["python3", "tools/make_tiny_qwen35_gguf.py", BUILD / "tiny-qwen35.gguf"], "hybrid-fixture")

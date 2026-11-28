@@ -181,6 +181,8 @@ $(B)/ext_test: tests/ext_test.c core/ie_ext.h $(TEST_SRC) $(HDR) | $(B)
 	$(CC) $(CFLAGS) -o $@ tests/ext_test.c $(TEST_SRC) $(LDLIBS)
 $(B)/vocab_shortlist_test: tests/vocab_shortlist_test.c $(TEST_SRC) $(HDR) | $(B)
 	$(CC) $(CFLAGS) -o $@ tests/vocab_shortlist_test.c $(TEST_SRC) $(LDLIBS)
+$(B)/spec_rej_test: tests/spec_rej_test.c src/gen.c $(TEST_SRC) $(HDR) | $(B)
+	$(CC) $(CFLAGS) -o $@ tests/spec_rej_test.c src/gen.c $(TEST_SRC) $(LDLIBS)
 
 MODELS = $(B)/tiny-qwen2.gguf $(B)/tiny-llama.gguf $(B)/tiny-llama-k.gguf $(B)/tiny-flint.gguf
 $(MODELS) &: tools/make_tiny_gguf.py | $(B)
@@ -244,7 +246,7 @@ $(B)/wmma_gfx1100.hsaco: $(B)/wmma_gfx1100.o
 $(B)/kernel_abi_v0.hsaco: tests/kernel_abi_v0.c | $(B)
 	$(GPU_CC) -x c -std=c11 --target=amdgcn-amd-amdhsa -mcpu=gfx1100 -nogpulib -nostdlib -shared -o $@ $<
 
-gfx1100-check-build: $(B)/wmma_gfx1100_check $(B)/wmma_gfx1100.hsaco $(B)/kernel_abi_v0.hsaco
+gfx1100-check-build: $(B)/wmma_gfx1100_check $(B)/wmma_gfx1100.hsaco $(B)/kernel_abi_v0.hsaco $(B)/spec_rej_test
 
 .PHONY: gfx1100-check-build
 

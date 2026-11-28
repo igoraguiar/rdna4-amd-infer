@@ -18,6 +18,7 @@ static void usage(void) {
           "              [--dump-logits FILE] [--hsaco build/ie_kernels.hsaco] [--info]\n"
           "              [--tokens-file FILE] [--ppl [--ppl-first N] [--kld-save FILE | --kld FILE]] [--stop]\n"
           "              [--draft D [--mtp FILE] [--draft-pmin P]] [--chunk N]\n"
+          "              [--spec-accept exact|rejection|block] [--spec-draft-top-p P]\n"
           "  --stop: end the generation at the end-of-sequence token\n"
           "  --draft D: speculative decoding with the model's MTP head, up to D = 1 to 8 drafts per step (GPU);\n"
           "             without --draft: 3 when there is an MTP head (--mtp FILE or the model's own), else off; 0: off\n"
@@ -35,7 +36,8 @@ static void usage(void) {
 int main(int argc, char **argv) {
   const char *mtp_path = NULL, *df_path = NULL, *ds_path = NULL;
   uint32_t draft = DRAFT_AUTO, chunk = 0, top_k = 0; /* chunk 0: by the model (flint 512, else 256) */
-  float temp = 0.0f, top_p = 1.0f, pmin = 0.6f;
+  float temp = 0.0f, top_p = 1.0f, pmin = 0.6f, draft_top_p = 0.0f;
+  int spec_accept = SPEC_ACCEPT_AUTO;
   uint64_t seed = 1;
   const char *path = NULL, *be = "cpu", *toks = "1", *dump = NULL, *hsaco = "build/ie_kernels.hsaco", *tfile = NULL;
   const char *kld_save = NULL, *kld_base = NULL;
@@ -59,6 +61,13 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--dspark") && i + 1 < argc) ds_path = argv[++i];
     else if (!strcmp(argv[i], "--chunk") && i + 1 < argc) chunk = (uint32_t)atoi(argv[++i]);
     else if (!strcmp(argv[i], "--draft-pmin") && i + 1 < argc) pmin = (float)atof(argv[++i]);
+    else if (!strcmp(argv[i], "--spec-accept") && i + 1 < argc) {
+      const char *m = argv[++i];
+      if (!strcmp(m, "exact")) spec_accept = SPEC_ACCEPT_EXACT;
+      else if (!strcmp(m, "rejection")) spec_accept = SPEC_ACCEPT_REJECTION;
+      else if (!strcmp(m, "block")) spec_accept = SPEC_ACCEPT_BLOCK;
+      else ie_die("--spec-accept: expected exact, rejection, or block");
+    } else if (!strcmp(argv[i], "--spec-draft-top-p") && i + 1 < argc) draft_top_p = (float)atof(argv[++i]);
     else if (!strcmp(argv[i], "--temp") && i + 1 < argc) temp = (float)atof(argv[++i]);
     else if (!strcmp(argv[i], "--top-k") && i + 1 < argc) top_k = (uint32_t)atoi(argv[++i]);
     else if (!strcmp(argv[i], "--top-p") && i + 1 < argc) top_p = (float)atof(argv[++i]);
@@ -186,7 +195,8 @@ int main(int argc, char **argv) {
   uint32_t n_nll = 0;
   uint32_t n_timed = 0;
   sampler sp = {temp, top_p, top_k, seed * 0x9E3779B97F4A7C15ull + 1, malloc((size_t)m.vocab * 4), malloc((size_t)m.vocab * 4),
-                malloc(16 * 64 * 4), malloc(16 * 64 * 4), .dry_reset = -1, .vocab = m.vocab}; /* ie-run: no loop penalty (dry_mult 0) */
+                malloc(16 * 64 * 4), malloc(16 * 64 * 4), .dry_reset = -1, .vocab = m.vocab,
+                .spec_accept = spec_accept, .draft_top_p = draft_top_p}; /* ie-run: no loop penalty (dry_mult 0) */
   if (temp > 0.0f && (ppl || dump)) ie_die("--temp: not with --ppl or --dump-logits");
   uint32_t start = 0, hrow = 0;
   if (use_pf) { /* the prompt in chunks (prefill), then one token per step */

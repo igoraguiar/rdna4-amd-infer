@@ -763,9 +763,12 @@ static uint32_t lookup_draft(const uint32_t *t, uint32_t n, uint32_t D, uint32_t
 
 /* DFlash: drafts for the block [t(P), mask...] at P (the drafter context
  * is up to date): the block run, the top-k candidates of rows 1 .. n, and
- * the selector's path from the anchor t(P) (greedy). Returns n. */
-static uint32_t df_draft(backend *b, const model *m, const graph *g, sampler *sp, uint32_t tP, uint32_t P, uint32_t n, uint32_t *d,
-                         float pmin) {
+ * the selector's path from the anchor t(P). When stoch != 0 (temp > 0 with
+ * rejection/block verification), samples each step from the exact conditioned
+ * score distribution and writes q_out[j]. Returns nd (0 .. n). */
+static uint32_t df_draft(backend *b, const model *m, const graph *g, sampler *sp, uint32_t V, uint32_t tP, uint32_t P,
+                         uint32_t n, uint32_t *d, float pmin, int stoch, uint64_t *drng, float draft_top_p,
+                         spec_qdist *q_out) {
   const dflash *df = m->df;
   const uint32_t K = df->top_k, R = df->rank, B = n + 1;
   uint32_t bt[17];
@@ -796,8 +799,15 @@ static uint32_t df_draft(backend *b, const model *m, const graph *g, sampler *sp
     nstride = s ? atoi(s) : 1;
     if (nstride < 1) nstride = 1;
   }
-  float *hp = nosel ? NULL : malloc((size_t)n * ss * 4), *pc = nosel ? NULL : malloc((size_t)R * 4),
-        *sc = nosel ? NULL : malloc((size_t)R * 4);
+  float hp_stk[4096], pc_stk[512], sc_stk[512];
+  const size_t hp_n = nosel ? 0u : (size_t)n * ss;
+  float *hp = nosel ? NULL : (hp_n <= 4096u ? hp_stk : malloc(hp_n * 4u));
+  float *pc = nosel ? NULL : (R <= 512u ? pc_stk : malloc((size_t)R * 4u));
+  float *sc = nosel ? NULL : (R <= 512u ? sc_stk : malloc((size_t)R * 4u));
+  if (!nosel && (!hp || !pc || !sc)) ie_die("df_draft: out of memory");
+  uint32_t nd_stoch = 0u;
+  const int pmin_set = getenv("IE_DFLASH_PMIN") != NULL;
+  const float stoch_pmin = pmin_set ? pmin : 0.0f;
   for (int pass = 0; pass < npass; pass++) {
     b->run(b, 3, bt, B, P, 0, NULL, NULL);
     if (!b->topk(b, g->df_logits, 1, n, m->df_head.rows ? m->df_head.rows : m->vocab, K, uv, ci))
@@ -805,33 +815,75 @@ static uint32_t df_draft(backend *b, const model *m, const graph *g, sampler *sp
     if (m->df_head.rows) /* draft vocabulary rows -> token ids */
       for (uint32_t j = 0; j < n * K; j++) ci[j] = model_draft_tok(m, ci[j]);
     if (!nosel) b->read_rows(b, g->df_sel, 1, n, hp);
+    const int do_stoch = stoch && q_out && drng && sp && sp->temp > 0.0f && pass + 1 == npass;
     uint32_t prev = tP;
-    for (uint32_t j = 0; j < n && nosel; j++) {
-      uint32_t bi = 0;
-      for (uint32_t c = 1; c < K; c++) if (uv[j * K + c] > uv[j * K + bi]) bi = c;
-      d[j + 1] = ci[j * K + bi];
-    }
-    for (uint32_t j = 0; j < n && !nosel; j++) {
-      model_df_code(m, 0, prev, pc);
-      const float *h = hp + (size_t)j * ss;
-      for (uint32_t r = 0; r < R; r++) pc[r] *= h[r];
-      float best = -INFINITY;
-      uint32_t bi = 0;
-      for (uint32_t c = 0; c < K; c++) {
-        const uint32_t tok = ci[j * K + c];
-        model_df_code(m, 1, tok, sc);
-        float s = 0.0f;
-        for (uint32_t r = 0; r < R; r++) s += pc[r] * sc[r];
-        s += uv[j * K + c];
-        if (s > best) best = s, bi = tok;
+    if (do_stoch) {
+      const uint32_t ke = K <= IE_QDIST_MAX ? K : IE_QDIST_MAX;
+      float sc_row[IE_QDIST_MAX];
+      nd_stoch = 0u;
+      for (uint32_t j = 0; j < n; j++) {
+        if (nosel) {
+          for (uint32_t c = 0; c < ke; c++) sc_row[c] = uv[j * K + c];
+        } else {
+          model_df_code(m, 0, prev, pc);
+          const float *h = hp + (size_t)j * ss;
+          for (uint32_t r = 0; r < R; r++) pc[r] *= h[r];
+          for (uint32_t c = 0; c < ke; c++) {
+            const uint32_t tok = ci[j * K + c];
+            model_df_code(m, 1, tok, sc);
+            float s = 0.0f;
+            for (uint32_t r = 0; r < R; r++) s += pc[r] * sc[r];
+            sc_row[c] = s + uv[j * K + c];
+          }
+        }
+        /* Pre-draw stopping check (depends only on prev and sc_row, never on the sampled token -> lossless). */
+        if (stoch_pmin > 0.0f) {
+          float mx = -INFINITY;
+          for (uint32_t c = 0; c < ke; c++)
+            if (isfinite(sc_row[c]) && sc_row[c] > mx) mx = sc_row[c];
+          if (!isfinite(mx)) break;
+          float z = 0.0f;
+          for (uint32_t c = 0; c < ke; c++)
+            if (isfinite(sc_row[c])) z += expf(sc_row[c] - mx);
+          if (!(z > 0.0f) || 1.0f < stoch_pmin * z) break;
+        }
+        spec_qdist_from_scores(sp, V, draft_top_p, sc_row, ci + j * K, ke, &q_out[j]);
+        if (!q_out[j].n) break;
+        const uint32_t pick = spec_qdist_draw(&q_out[j], drng);
+        d[j + 1] = prev = q_out[j].id[pick];
+        nd_stoch = j + 1u;
       }
-      d[j + 1] = prev = bi;
+    } else {
+      for (uint32_t j = 0; j < n && nosel; j++) {
+        uint32_t bi = 0;
+        for (uint32_t c = 1; c < K; c++) if (uv[j * K + c] > uv[j * K + bi]) bi = c;
+        d[j + 1] = ci[j * K + bi];
+      }
+      for (uint32_t j = 0; j < n && !nosel; j++) {
+        model_df_code(m, 0, prev, pc);
+        const float *h = hp + (size_t)j * ss;
+        for (uint32_t r = 0; r < R; r++) pc[r] *= h[r];
+        float best = -INFINITY;
+        uint32_t bi = 0;
+        for (uint32_t c = 0; c < K; c++) {
+          const uint32_t tok = ci[j * K + c];
+          model_df_code(m, 1, tok, sc);
+          float s = 0.0f;
+          for (uint32_t r = 0; r < R; r++) s += pc[r] * sc[r];
+          s += uv[j * K + c];
+          if (s > best) best = s, bi = tok;
+        }
+        d[j + 1] = prev = bi;
+      }
     }
     if (pass + 1 < npass) /* the next pass reads the chain: the coarse plan, then the refinement */
       for (uint32_t j = 1; j <= (uint32_t)nfill; j++)
         if ((int)((j - 1) % (uint32_t)nstride) == 0) bt[j] = d[j];
   }
-  free(hp), free(pc), free(sc);
+  if (hp && hp != hp_stk) free(hp);
+  if (pc && pc != pc_stk) free(pc);
+  if (sc && sc != sc_stk) free(sc);
+  if (stoch && q_out && drng && sp && sp->temp > 0.0f) return nd_stoch;
   /* Keep the drafts while the drafter's probability of each (softmax over
    * its top K logits) is at least pmin, as the MTP drafts. */
   uint32_t nd = 0;
@@ -930,7 +982,7 @@ static uint32_t dd_tree(const float *uv, const uint32_t *ci, uint32_t K, uint32_
  *   - Free 0-ms CPU suffix-lookup graft (lookup_draft): grafts 2..4 tokens from
  *     the longest prompt/answer suffix match into remaining node budget up to W,
  *     deduplicating shared prefix edges against already-drafted MTP nodes. */
-enum { MTP_TK = 8, QDIST_MAX = 32 };
+enum { MTP_TK = 8, QDIST_MAX = IE_QDIST_MAX };
 
 typedef struct {
   uint32_t tok;
@@ -939,15 +991,109 @@ typedef struct {
   float p;
 } mtp_tnode;
 
-typedef struct {
-  uint8_t n; /* > 0 when this node's primary child was sampled from q[0..n-1] */
-  uint32_t id[QDIST_MAX];
-  double q[QDIST_MAX];
-} mtp_qdist;
+typedef spec_qdist mtp_qdist;
 
 static double drng_u01(uint64_t *r) {
   *r ^= *r >> 12, *r ^= *r << 25, *r ^= *r >> 27;
   return (double)((*r * 2685821657736338717ull) >> 11) / 9007199254740992.0;
+}
+
+static float spec_resolve_draft_top_p(const sampler *sp) {
+  if (sp && sp->draft_top_p > 0.0f && sp->draft_top_p <= 1.0f) return sp->draft_top_p;
+  const char *e = getenv("IE_SPEC_DRAFT_TOP_P");
+  if (e && e[0]) {
+    const float v = (float)atof(e);
+    if (v > 0.0f && v <= 1.0f) return v;
+  }
+  return 1.0f;
+}
+
+static int spec_resolve_accept(const sampler *sp, int rej_on) {
+  if (!rej_on) return SPEC_ACCEPT_EXACT;
+  if (sp && sp->spec_accept != SPEC_ACCEPT_AUTO) return sp->spec_accept;
+  const char *e = getenv("IE_SPEC_ACCEPT");
+  if (e && e[0]) {
+    if (!strcmp(e, "exact") || !strcmp(e, "0")) return SPEC_ACCEPT_EXACT;
+    if (!strcmp(e, "rejection") || !strcmp(e, "tokenwise") || !strcmp(e, "1")) return SPEC_ACCEPT_REJECTION;
+    if (!strcmp(e, "block") || !strcmp(e, "2")) return SPEC_ACCEPT_BLOCK;
+  }
+  return SPEC_ACCEPT_BLOCK;
+}
+
+void spec_qdist_from_scores(const sampler *sp, uint32_t V, float draft_top_p, const float *scores, const uint32_t *ids,
+                            uint32_t K, spec_qdist *qd) {
+  qd->n = 0;
+  if (!sp || sp->temp <= 0.0f || !scores || !ids || !K) return;
+  const uint32_t lim = sp->vocab ? sp->vocab : (V ? V : 0xFFFFFFFFu);
+  uint32_t id_t[IE_QDIST_MAX], nq = 0u;
+  float v_t[IE_QDIST_MAX];
+  for (uint32_t c = 0; c < K; c++) {
+    const uint32_t tok = ids[c];
+    const float sc = scores[c];
+    if (tok >= lim || !isfinite(sc)) continue;
+    int dup = -1;
+    for (uint32_t j = 0; j < nq; j++)
+      if (id_t[j] == tok) { dup = (int)j; break; }
+    if (dup >= 0) {
+      if (sc > v_t[dup]) v_t[dup] = sc;
+      continue;
+    }
+    if (nq < IE_QDIST_MAX) {
+      id_t[nq] = tok, v_t[nq] = sc, nq++;
+    } else {
+      uint32_t mn = 0;
+      for (uint32_t j = 1; j < nq; j++)
+        if (v_t[j] < v_t[mn] || (v_t[j] == v_t[mn] && id_t[j] > id_t[mn])) mn = j;
+      if (sc > v_t[mn] || (sc == v_t[mn] && tok < id_t[mn])) id_t[mn] = tok, v_t[mn] = sc;
+    }
+  }
+  if (!nq) return;
+  for (uint32_t i = 1; i < nq; i++) {
+    const float vv = v_t[i];
+    const uint32_t ii = id_t[i];
+    uint32_t j = i;
+    while (j && (v_t[j - 1] < vv || (v_t[j - 1] == vv && id_t[j - 1] > ii)))
+      v_t[j] = v_t[j - 1], id_t[j] = id_t[j - 1], j--;
+    v_t[j] = vv, id_t[j] = ii;
+  }
+  const uint32_t kcap = sample_k(sp, V ? V : lim);
+  if (nq > kcap) nq = kcap;
+  if (!nq) return;
+  double w[IE_QDIST_MAX], z = 0.0;
+  const double inv_t = 1.0 / (double)sp->temp;
+  const double mx = (double)v_t[0];
+  for (uint32_t c = 0; c < nq; c++) {
+    const double e = exp(((double)v_t[c] - mx) * inv_t);
+    w[c] = isfinite(e) ? e : 0.0;
+    z += w[c];
+  }
+  if (!(z > 0.0) || !isfinite(z)) return;
+  float eff_p = sp->top_p > 0.0f && sp->top_p < 1.0f ? sp->top_p : 1.0f;
+  if (draft_top_p > 0.0f && draft_top_p < eff_p) eff_p = draft_top_p;
+  uint32_t mq = nq;
+  double zq = z;
+  if (eff_p < 1.0f && nq > 1u) {
+    double cum = 0.0;
+    uint32_t m = 0;
+    while (m < nq && cum < (double)eff_p * z) cum += w[m++];
+    if (!m) m = 1u, cum = w[0];
+    mq = m, zq = cum;
+  }
+  if (!(zq > 0.0) || !isfinite(zq)) return;
+  qd->n = (uint8_t)mq;
+  const double inv_q = 1.0 / zq;
+  for (uint32_t c = 0; c < mq; c++) qd->id[c] = id_t[c], qd->q[c] = w[c] * inv_q;
+}
+
+uint32_t spec_qdist_draw(const spec_qdist *qd, uint64_t *rng) {
+  double u = drng_u01(rng);
+  uint32_t last = 0;
+  for (uint32_t c = 0; c < qd->n; c++) {
+    if (qd->q[c] > 0.0) last = c;
+    u -= qd->q[c];
+    if (u <= 0.0 && qd->q[c] > 0.0) return c;
+  }
+  return last;
 }
 
 static void mtp_qdist_make(const sampler *sp, uint32_t V, int rej_on, const float *uv, const uint32_t *ci,
@@ -989,12 +1135,15 @@ static void mtp_qdist_make(const sampler *sp, uint32_t V, int rej_on, const floa
   for (uint32_t c = 0; c < MTP_TK; c++) ep_out[c] = 0.0f;
   for (uint32_t c = 0; c < nq; c++) ep_out[c] = (float)(w[c] * inv_tot);
 
+  float eff_p = sp->top_p > 0.0f && sp->top_p < 1.0f ? sp->top_p : 1.0f;
+  const float dtp = spec_resolve_draft_top_p(sp);
+  if (dtp > 0.0f && dtp < eff_p) eff_p = dtp;
   uint32_t mq = nq;
   double zq = z8;
-  if (sp->top_p < 1.0f && nq > 1u) {
+  if (eff_p < 1.0f && nq > 1u) {
     double cum = 0.0;
     uint32_t m = 0;
-    while (m < nq && cum < (double)sp->top_p * z8) cum += w[m++];
+    while (m < nq && cum < (double)eff_p * z8) cum += w[m++];
     if (!m) m = 1u, cum = w[0];
     mq = m, zq = cum;
   }
@@ -1005,14 +1154,7 @@ static void mtp_qdist_make(const sampler *sp, uint32_t V, int rej_on, const floa
 }
 
 static uint32_t mtp_qdist_draw(const mtp_qdist *qd, uint64_t *drng) {
-  double u = drng_u01(drng);
-  uint32_t last = 0;
-  for (uint32_t c = 0; c < qd->n; c++) {
-    if (qd->q[c] > 0.0) last = c;
-    u -= qd->q[c];
-    if (u <= 0.0 && qd->q[c] > 0.0) return c;
-  }
-  return last;
+  return spec_qdist_draw(qd, drng);
 }
 
 static void mtp_probs(const float *uv, uint32_t K, float *pr) {
@@ -1029,11 +1171,13 @@ static void mtp_probs(const float *uv, uint32_t K, float *pr) {
   for (uint32_t c = 0; c < K; c++) pr[c] *= inv;
 }
 
-static void mtp_run_topk(backend *b, const model *m, const graph *g, const uint32_t *toks, uint32_t T, uint32_t pos,
-                         int last_only, uint32_t r0, uint32_t nrows, float *uv, uint32_t *ci, float *up) {
+static uint32_t mtp_run_topk_k(backend *b, const model *m, const graph *g, const uint32_t *toks, uint32_t T, uint32_t pos,
+                               int last_only, uint32_t r0, uint32_t nrows, uint32_t max_k, float *uv, uint32_t *ci,
+                               float *up) {
   struct ie_mtp_tree *mtr = graph_mtp_tr(g);
   const uint32_t nv = m->out_draft.rows ? m->out_draft.rows : m->vocab;
-  const uint32_t K = nv < MTP_TK ? nv : MTP_TK;
+  const uint32_t cap_k = max_k <= IE_QDIST_MAX ? max_k : IE_QDIST_MAX;
+  const uint32_t K = nv < cap_k ? nv : cap_k;
   uint32_t da[16];
   float dp[16], lse[16];
   for (uint32_t r = 0; r < 16u; r++) lse[r] = NAN;
@@ -1043,12 +1187,12 @@ static void mtp_run_topk(backend *b, const model *m, const graph *g, const uint3
   const int done = mtr->topk_done;
   mtr->on = 0, mtr->topk_k = 0, mtr->topk_v = NULL, mtr->topk_i = NULL, mtr->topk_lse = NULL, mtr->topk_done = 0;
   if (!done && !b->topk(b, g->mtp_logits, r0, nrows, nv, K, uv, ci))
-    ie_die("mtp tree: top k on the GPU failed");
+    ie_die("mtp topk: top k on the GPU failed");
   if (m->out_draft.rows)
     for (uint32_t j = 0; j < nrows * K; j++) ci[j] = model_draft_tok(m, ci[j]);
   for (uint32_t r = nrows; r-- > 0;) {
-    float rp[MTP_TK];
-    uint32_t ri[MTP_TK];
+    float rp[IE_QDIST_MAX];
+    uint32_t ri[IE_QDIST_MAX];
     if (done && isfinite(lse[r])) {
       for (uint32_t c = 0; c < K; c++) {
         const float v = uv[(size_t)r * K + c];
@@ -1058,10 +1202,16 @@ static void mtp_run_topk(backend *b, const model *m, const graph *g, const uint3
       mtp_probs(uv + (size_t)r * K, K, rp);
     }
     for (uint32_t c = 0; c < K; c++) ri[c] = ci[(size_t)r * K + c];
-    for (uint32_t c = K; c < MTP_TK; c++) rp[c] = 0.0f, ri[c] = 0u;
-    memcpy(up + (size_t)r * MTP_TK, rp, sizeof rp);
-    memcpy(ci + (size_t)r * MTP_TK, ri, sizeof ri);
+    for (uint32_t c = K; c < cap_k; c++) rp[c] = 0.0f, ri[c] = 0u;
+    memcpy(up + (size_t)r * cap_k, rp, (size_t)cap_k * sizeof(float));
+    memcpy(ci + (size_t)r * cap_k, ri, (size_t)cap_k * sizeof(uint32_t));
   }
+  return K;
+}
+
+static void mtp_run_topk(backend *b, const model *m, const graph *g, const uint32_t *toks, uint32_t T, uint32_t pos,
+                         int last_only, uint32_t r0, uint32_t nrows, float *uv, uint32_t *ci, float *up) {
+  (void)mtp_run_topk_k(b, m, g, toks, T, pos, last_only, r0, nrows, MTP_TK, uv, ci, up);
 }
 
 static void mtp_run_frontier(backend *b, const model *m, const graph *g, uint32_t P, mtp_tnode *tr, const uint8_t *fidx,
@@ -1512,6 +1662,119 @@ emit_tree:
   }
 }
 
+/* Build the exact normalized target candidate distribution (matching sample_cands / sample with dry_apply, temp,
+ * top_k, top_p) into id_out[0..m-1], pd_out[0..m-1] (capacity cap <= 1024).
+ * Returns 1 on success (m >= 1, sum(pd_out) == 1), 0 if K > cap and caller should fall back to sample(). */
+static int spec_build_target_dist(sampler *sp, const float *cv_row, const uint32_t *ci_row, uint32_t KS, int cands,
+                                  const float *lg_row, uint32_t V, uint32_t cap, uint32_t *id_out, double *pd_out,
+                                  uint32_t *m_out) {
+  const uint32_t lim = sp->vocab ? sp->vocab : 0xFFFFFFFFu;
+  float v_buf[1024];
+  uint32_t m = 0u;
+  if (cap > 1024u) cap = 1024u;
+
+  if (cands) {
+    for (uint32_t i = 0; i < KS && m < cap; i++) {
+      if (ci_row[i] < lim && isfinite(cv_row[i])) v_buf[m] = cv_row[i], id_out[m] = ci_row[i], m++;
+    }
+  } else {
+    const uint32_t K = sample_k(sp, V);
+    if (K > cap || (K == V && V > cap)) return 0;
+    uint32_t hn = 0;
+    for (uint32_t i = 0; i < V; i++) {
+      if (hn < K) {
+        uint32_t c = hn++;
+        id_out[c] = i;
+        while (c && lg_row[id_out[(c - 1u) / 2u]] > lg_row[id_out[c]]) {
+          uint32_t pp = (c - 1u) / 2u, t = id_out[pp];
+          id_out[pp] = id_out[c], id_out[c] = t, c = pp;
+        }
+      } else if (lg_row[i] > lg_row[id_out[0]]) {
+        id_out[0] = i;
+        uint32_t c = 0;
+        for (;;) {
+          uint32_t l = 2u * c + 1u, r = l + 1u, mn = c;
+          if (l < hn && lg_row[id_out[l]] < lg_row[id_out[mn]]) mn = l;
+          if (r < hn && lg_row[id_out[r]] < lg_row[id_out[mn]]) mn = r;
+          if (mn == c) break;
+          uint32_t t = id_out[mn];
+          id_out[mn] = id_out[c], id_out[c] = t, c = mn;
+        }
+      }
+    }
+    for (uint32_t i = 0; i < hn; i++) v_buf[i] = lg_row[id_out[i]];
+    for (uint32_t i = 1; i < hn; i++) {
+      const float vv = v_buf[i];
+      const uint32_t ii = id_out[i];
+      uint32_t j = i;
+      while (j && (v_buf[j - 1] < vv || (v_buf[j - 1] == vv && id_out[j - 1] > ii)))
+        v_buf[j] = v_buf[j - 1], id_out[j] = id_out[j - 1], j--;
+      v_buf[j] = vv, id_out[j] = ii;
+    }
+    for (uint32_t i = 0; i < hn; i++) {
+      if (id_out[i] < lim && isfinite(v_buf[i])) {
+        if (m != i) v_buf[m] = v_buf[i], id_out[m] = id_out[i];
+        m++;
+      }
+    }
+  }
+  if (!m) {
+    id_out[0] = 0u, pd_out[0] = 1.0, *m_out = 1u;
+    return 1;
+  }
+  if (sp->dry_mult > 0.0f && sp->dry_allowed && sp->dry_bits) dry_apply(sp, v_buf, id_out, m);
+  if (sp->temp <= 0.0f) {
+    pd_out[0] = 1.0, *m_out = 1u;
+    return 1;
+  }
+  double z = 0.0;
+  const float mx = v_buf[0];
+  for (uint32_t i = 0; i < m; i++) {
+    const float w = expf((v_buf[i] - mx) / sp->temp);
+    pd_out[i] = isfinite(w) ? (double)w : 0.0;
+    z += pd_out[i];
+  }
+  if (!(z > 0.0) || !isfinite(z)) {
+    pd_out[0] = 1.0, *m_out = 1u;
+    return 1;
+  }
+  if (sp->top_p < 1.0f && m > 1u) {
+    double c = 0.0;
+    uint32_t keep = 0;
+    while (keep < m && c < (double)sp->top_p * z) c += pd_out[keep++];
+    if (!keep) keep = 1u, c = pd_out[0];
+    m = keep, z = c;
+  }
+  const double inv_z = 1.0 / z;
+  for (uint32_t i = 0; i < m; i++) pd_out[i] *= inv_z;
+  *m_out = m;
+  return 1;
+}
+
+static uint32_t spec_draw_dist(sampler *sp, const uint32_t *id_buf, const double *pd, uint32_t m) {
+  double u = rng_u01(sp);
+  uint32_t last_nz = 0;
+  for (uint32_t i = 0; i < m; i++) {
+    if (pd[i] > 0.0) last_nz = i;
+    u -= pd[i];
+    if (u <= 0.0 && pd[i] > 0.0) return id_buf[i];
+  }
+  return id_buf[last_nz];
+}
+
+static double spec_q_prob(const spec_qdist *qd, uint32_t draft_tok, uint32_t tok) {
+  if (!qd || qd->n == 0u) return tok == draft_tok ? 1.0 : 0.0;
+  for (uint32_t c = 0; c < qd->n; c++)
+    if (qd->id[c] == tok) return qd->q[c];
+  return 0.0;
+}
+
+static double spec_p_prob(const uint32_t *id_buf, const double *pd, uint32_t m, uint32_t tok) {
+  for (uint32_t i = 0; i < m; i++)
+    if (id_buf[i] == tok) return pd[i];
+  return 0.0;
+}
+
 /* Exact multi-draft speculative rejection step (Leviathan et al. 2023 / SpecInfer):
  * builds the exact target candidate distribution (matching sample_cands / sample with dry_apply, temp, top_k, top_p),
  * tests stochastic primary child (if qd->n > 0) via min(1, p(c)/q(c)) + max(0, p - q) residual, then tests any
@@ -1520,86 +1783,17 @@ static uint32_t spec_rej_step(sampler *sp, float *cv_row, uint32_t *ci_row, uint
                               uint32_t V, const mtp_qdist *qd, const uint32_t *ctok, const uint32_t *cid_node,
                               uint32_t n_child, uint32_t *acc_node) {
   *acc_node = 0u;
-  const uint32_t lim = sp->vocab ? sp->vocab : 0xFFFFFFFFu;
-  float v_buf[1024];
-  uint32_t id_buf[1024];
-  uint32_t m = 0;
-
-  if (cands) {
-    for (uint32_t i = 0; i < KS && m < 1024u; i++) {
-      if (ci_row[i] < lim && isfinite(cv_row[i])) v_buf[m] = cv_row[i], id_buf[m] = ci_row[i], m++;
-    }
-  } else {
-    const uint32_t K = sample_k(sp, V);
-    if (K >= V || K > 1024u) return sample(sp, lg_row, V);
-    uint32_t hn = 0;
-    for (uint32_t i = 0; i < V; i++) {
-      if (hn < K) {
-        uint32_t c = hn++;
-        id_buf[c] = i;
-        while (c && lg_row[id_buf[(c - 1u) / 2u]] > lg_row[id_buf[c]]) {
-          uint32_t pp = (c - 1u) / 2u, t = id_buf[pp];
-          id_buf[pp] = id_buf[c], id_buf[c] = t, c = pp;
-        }
-      } else if (lg_row[i] > lg_row[id_buf[0]]) {
-        id_buf[0] = i;
-        uint32_t c = 0;
-        for (;;) {
-          uint32_t l = 2u * c + 1u, r = l + 1u, mn = c;
-          if (l < hn && lg_row[id_buf[l]] < lg_row[id_buf[mn]]) mn = l;
-          if (r < hn && lg_row[id_buf[r]] < lg_row[id_buf[mn]]) mn = r;
-          if (mn == c) break;
-          uint32_t t = id_buf[mn];
-          id_buf[mn] = id_buf[c], id_buf[c] = t, c = mn;
-        }
-      }
-    }
-    for (uint32_t i = 0; i < hn; i++) v_buf[i] = lg_row[id_buf[i]];
-    for (uint32_t i = 1; i < hn; i++) {
-      const float vv = v_buf[i];
-      const uint32_t ii = id_buf[i];
-      uint32_t j = i;
-      while (j && (v_buf[j - 1] < vv || (v_buf[j - 1] == vv && id_buf[j - 1] > ii)))
-        v_buf[j] = v_buf[j - 1], id_buf[j] = id_buf[j - 1], j--;
-      v_buf[j] = vv, id_buf[j] = ii;
-    }
-    for (uint32_t i = 0; i < hn; i++) {
-      if (id_buf[i] < lim && isfinite(v_buf[i])) {
-        if (m != i) v_buf[m] = v_buf[i], id_buf[m] = id_buf[i];
-        m++;
-      }
-    }
-  }
-  if (!m) return 0u;
-  if (sp->dry_mult > 0.0f && sp->dry_allowed && sp->dry_bits) dry_apply(sp, v_buf, id_buf, m);
+  uint32_t id_buf[1024], m = 0u;
+  double pd[1024];
+  if (!spec_build_target_dist(sp, cv_row, ci_row, KS, cands, lg_row, V, 1024u, id_buf, pd, &m))
+    return sample(sp, lg_row, V);
   if (sp->temp <= 0.0f) return id_buf[0];
-
-  double pd[1024], z = 0.0;
-  const float mx = v_buf[0];
-  for (uint32_t i = 0; i < m; i++) {
-    const float w = expf((v_buf[i] - mx) / sp->temp);
-    pd[i] = isfinite(w) ? (double)w : 0.0;
-    z += pd[i];
-  }
-  if (!(z > 0.0) || !isfinite(z)) return id_buf[0];
-  if (sp->top_p < 1.0f && m > 1u) {
-    double c = 0.0;
-    uint32_t keep = 0;
-    while (keep < m && c < (double)sp->top_p * z) c += pd[keep++];
-    if (!keep) keep = 1u, c = pd[0];
-    m = keep, z = c;
-  }
-  const double inv_z = 1.0 / z;
-  for (uint32_t i = 0; i < m; i++) pd[i] *= inv_z;
 
   uint32_t r0 = 0u;
   if (qd && qd->n > 0u && n_child > 0u) {
     const uint32_t ztok = ctok[0];
-    double qz = 0.0, pz = 0.0;
-    for (uint32_t c = 0; c < qd->n; c++)
-      if (qd->id[c] == ztok) { qz = qd->q[c]; break; }
-    for (uint32_t i = 0; i < m; i++)
-      if (id_buf[i] == ztok) { pz = pd[i]; break; }
+    const double qz = spec_q_prob(qd, ztok, ztok);
+    const double pz = spec_p_prob(id_buf, pd, m, ztok);
     if (qz > 0.0) {
       if (pz >= qz || (pz > 0.0 && rng_u01(sp) * qz < pz)) {
         *acc_node = cid_node[0];
@@ -1607,9 +1801,7 @@ static uint32_t spec_rej_step(sampler *sp, float *cv_row, uint32_t *ci_row, uint
       }
       double rsum = 0.0;
       for (uint32_t i = 0; i < m; i++) {
-        double qi = 0.0;
-        for (uint32_t c = 0; c < qd->n; c++)
-          if (qd->id[c] == id_buf[i]) { qi = qd->q[c]; break; }
+        const double qi = spec_q_prob(qd, ztok, id_buf[i]);
         pd[i] = pd[i] > qi ? pd[i] - qi : 0.0;
         rsum += pd[i];
       }
@@ -1646,14 +1838,202 @@ static uint32_t spec_rej_step(sampler *sp, float *cv_row, uint32_t *ci_row, uint
     }
   }
 
-  double u = rng_u01(sp);
-  uint32_t last_nz = 0;
+  return spec_draw_dist(sp, id_buf, pd, m);
+}
+
+static int spec_is_stop(uint32_t tok, int64_t eos, int stop, const int64_t *stops, uint32_t n_stops) {
+  if (stop && (int64_t)tok == eos) return 1;
+  for (uint32_t s = 0; s < n_stops; s++)
+    if (stops[s] >= 0 && (int64_t)tok == stops[s]) return 1;
+  return 0;
+}
+
+/* Sample bonus token from normalized residual [scale * p(y) - q(y)]_+ (falling back to p if rsum <= 1e-15). */
+static uint32_t spec_draw_residual(sampler *sp, const uint32_t *id_buf, const double *pd, uint32_t m, double scale,
+                                   const spec_qdist *qd, uint32_t draft_tok) {
+  double res[1024], rsum = 0.0;
   for (uint32_t i = 0; i < m; i++) {
-    if (pd[i] > 0.0) last_nz = i;
-    u -= pd[i];
-    if (u <= 0.0 && pd[i] > 0.0) return id_buf[i];
+    const double qi = spec_q_prob(qd, draft_tok, id_buf[i]);
+    const double d = scale * pd[i] - qi;
+    res[i] = d > 0.0 ? d : 0.0;
+    rsum += res[i];
   }
-  return id_buf[last_nz];
+  if (rsum > 1e-15) {
+    const double inv = 1.0 / rsum;
+    for (uint32_t i = 0; i < m; i++) res[i] *= inv;
+    return spec_draw_dist(sp, id_buf, res, m);
+  }
+  return spec_draw_dist(sp, id_buf, pd, m);
+}
+
+/* Exact verification of a draft chain drafts[0..nd-1] with per-position proposal distributions qnode[0..nd-1].
+ * Supports:
+ *   - SPEC_ACCEPT_EXACT: sample-and-match
+ *   - SPEC_ACCEPT_REJECTION: tokenwise Leviathan et al. 2023
+ *   - SPEC_ACCEPT_BLOCK: exact Block Verification (Sun et al. 2024, Algorithm 2)
+ * Preserves exact joint distribution, DRY state/hit counts, reasoning-budget transitions, and stop/EOS boundaries. */
+uint32_t spec_verify_chain(sampler *sp, uint32_t V, int mode, uint32_t nd, const uint32_t *drafts,
+                           const spec_qdist *qnode, float *cv, uint32_t *ci, uint32_t KS, int cands, const float *lg,
+                           uint32_t lg_stride, uint32_t *a_out, const int64_t *stops, uint32_t n_stops, int64_t eos,
+                           int stop, uint32_t rem_tokens) {
+  if (!rem_tokens) return 0u;
+  if (nd > 15u) nd = 15u;
+  if (mode != SPEC_ACCEPT_BLOCK || nd == 0u || sp->temp <= 0.0f) {
+    uint32_t k = 0u;
+    for (uint32_t j = 0; j <= nd; j++) {
+      uint32_t acc_c = 0u;
+      if (reasoning_exhausted(sp)) {
+        a_out[j] = sp->reasoning_end_plus_one - 1u;
+        acc_c = (j < nd && a_out[j] == drafts[j]) ? (j + 1u) : 0u;
+      } else if (sp->temp > 0.0f && mode == SPEC_ACCEPT_REJECTION) {
+        const uint32_t ctok = j < nd ? drafts[j] : 0u;
+        const uint32_t cid1 = j + 1u;
+        a_out[j] = spec_rej_step(sp, cv ? cv + (size_t)j * KS : NULL, ci ? ci + (size_t)j * KS : NULL, KS, cands,
+                                 lg ? lg + (size_t)j * lg_stride : NULL, V, qnode ? &qnode[j] : NULL, &ctok, &cid1,
+                                 j < nd ? 1u : 0u, &acc_c);
+      } else if (sp->temp > 0.0f) {
+        a_out[j] = cands ? sample_cands(sp, cv + (size_t)j * KS, ci + (size_t)j * KS, KS)
+                         : sample(sp, lg + (size_t)j * lg_stride, V);
+        acc_c = (j < nd && a_out[j] == drafts[j]) ? (j + 1u) : 0u;
+      } else {
+        a_out[j] = cands ? ci[(size_t)j * KS] : sample_argmax(lg + (size_t)j * lg_stride, V);
+        acc_c = (j < nd && a_out[j] == drafts[j]) ? (j + 1u) : 0u;
+      }
+      const uint32_t tok = a_out[j];
+      commit_output_token(sp, tok);
+      const int st = spec_is_stop(tok, eos, stop, stops, n_stops) || (j + 1u >= rem_tokens);
+      if (st || j == nd || !acc_c) { k = j; break; }
+    }
+    return k;
+  }
+
+  /* SPEC_ACCEPT_BLOCK: Sun et al. 2024 Algorithm 2 (exact linear-time backward block verification). */
+  const uint32_t eff_nd = nd;
+  const uint32_t nrows = eff_nd + 1u;
+  const uint32_t cap = cands ? (KS <= 1024u ? KS : 1024u) : sample_k(sp, V);
+  if (cap == 0u || cap > 1024u) {
+    /* Cannot hold sparse target distributions (e.g. top_k == 0, top_p == 1.0, V > 1024): fall back to exact. */
+    return spec_verify_chain(sp, V, SPEC_ACCEPT_EXACT, nd, drafts, qnode, cv, ci, KS, cands, lg, lg_stride, a_out,
+                             stops, n_stops, eos, stop, rem_tokens);
+  }
+  uint32_t id_stk[16 * 64];
+  double pd_stk[16 * 64];
+  const size_t total_cap = (size_t)nrows * cap;
+  uint32_t *id_all = total_cap <= 16u * 64u ? id_stk : malloc(total_cap * sizeof(uint32_t));
+  double *pd_all = total_cap <= 16u * 64u ? pd_stk : malloc(total_cap * sizeof(double));
+  if (!id_all || !pd_all) ie_die("spec_verify_chain: out of memory");
+
+  uint32_t m_row[16] = {0};
+  uint32_t dry_hits_step[16] = {0};
+  double rho[17];
+  for (uint32_t i = 0; i <= eff_nd; i++) rho[i] = 0.0;
+  rho[0] = 1.0;
+
+  uint32_t sim_r_end1 = sp->reasoning_end_plus_one;
+  uint32_t sim_r_left = sp->reasoning_left;
+  const uint32_t dry_hits0 = sp->dry_hits;
+
+  for (uint32_t j = 0; j <= eff_nd; j++) {
+    uint32_t *id_j = id_all + (size_t)j * cap;
+    double *pd_j = pd_all + (size_t)j * cap;
+    if (sim_r_end1 && !sim_r_left) {
+      id_j[0] = sim_r_end1 - 1u, pd_j[0] = 1.0, m_row[j] = 1u;
+    } else {
+      sp->dry_x = drafts;
+      sp->dry_xn = j;
+      sp->dry_hits = dry_hits0;
+      const int ok = spec_build_target_dist(sp, cv ? cv + (size_t)j * KS : NULL, ci ? ci + (size_t)j * KS : NULL, KS,
+                                            cands, lg ? lg + (size_t)j * lg_stride : NULL, V, cap, id_j, pd_j,
+                                            &m_row[j]);
+      dry_hits_step[j] = sp->dry_hits - dry_hits0;
+      sp->dry_hits = dry_hits0;
+      sp->dry_xn = 0u;
+      sp->dry_x = NULL;
+      if (!ok) {
+        if (id_all != id_stk) free(id_all);
+        if (pd_all != pd_stk) free(pd_all);
+        return spec_verify_chain(sp, V, SPEC_ACCEPT_EXACT, nd, drafts, qnode, cv, ci, KS, cands, lg, lg_stride, a_out,
+                                 stops, n_stops, eos, stop, rem_tokens);
+      }
+    }
+    if (j == eff_nd) break;
+    const uint32_t dj = drafts[j];
+    const double pz = spec_p_prob(id_j, pd_j, m_row[j], dj);
+    const double qz = spec_q_prob(qnode ? &qnode[j] : NULL, dj, dj);
+    if (pz > 0.0 && qz > 0.0) {
+      const double r = rho[j] * (pz / qz);
+      rho[j + 1u] = r < 1.0 ? r : 1.0;
+    } else {
+      rho[j + 1u] = 0.0;
+    }
+    if (sim_r_end1) {
+      if (dj == sim_r_end1 - 1u) sim_r_end1 = 0u;
+      else if (sim_r_left) sim_r_left--;
+    }
+    if (rho[j + 1u] <= 0.0) break; /* P_row[j] is built (needed for m_{j+1} if j > 0); rows > j unreachable */
+  }
+
+  uint32_t acc = 0u, bonus = 0u;
+  int accepted = 0;
+  if (eff_nd > 0u && rho[eff_nd] > 0.0 && (rho[eff_nd] >= 1.0 - 1e-15 || rng_u01(sp) < rho[eff_nd])) {
+    acc = eff_nd, accepted = 1;
+    bonus = spec_draw_dist(sp, id_all + (size_t)eff_nd * cap, pd_all + (size_t)eff_nd * cap, m_row[eff_nd]);
+  }
+  if (!accepted) {
+    for (uint32_t i = eff_nd; i-- > 1u;) {
+      if (rho[i] <= 0.0) continue;
+      const uint32_t *id_i = id_all + (size_t)i * cap;
+      const double *pd_i = pd_all + (size_t)i * cap;
+      const uint32_t mi = m_row[i];
+      const spec_qdist *qi = qnode ? &qnode[i] : NULL;
+      const uint32_t di = drafts[i];
+      double m_next = 0.0;
+      if (!qi || qi->n == 0u) {
+        const double rp = rho[i] * spec_p_prob(id_i, pd_i, mi, di);
+        m_next = rp < 1.0 ? rp : 1.0;
+      } else {
+        for (uint32_t c = 0; c < qi->n; c++) {
+          const double qv = qi->q[c];
+          if (!(qv > 0.0)) continue;
+          const double rp = rho[i] * spec_p_prob(id_i, pd_i, mi, qi->id[c]);
+          m_next += rp < qv ? rp : qv;
+        }
+      }
+      const double num = rho[i] - m_next;
+      const double den = 1.0 - m_next;
+      if (num > 1e-15 && den > 1e-15) {
+        const double beta = num / den;
+        if (beta >= 1.0 - 1e-15 || rng_u01(sp) < beta) {
+          acc = i, accepted = 1;
+          bonus = spec_draw_residual(sp, id_i, pd_i, mi, rho[i], qi, di);
+          break;
+        }
+      }
+    }
+  }
+  if (!accepted) {
+    acc = 0u;
+    if (eff_nd > 0u)
+      bonus = spec_draw_residual(sp, id_all, pd_all, m_row[0], 1.0, qnode ? &qnode[0] : NULL, drafts[0]);
+    else
+      bonus = spec_draw_dist(sp, id_all, pd_all, m_row[0]);
+  }
+
+  if (id_all != id_stk) free(id_all);
+  if (pd_all != pd_stk) free(pd_all);
+
+  uint32_t final_k = acc;
+  for (uint32_t j = 0; j <= acc; j++) {
+    const uint32_t tok = j < acc ? drafts[j] : bonus;
+    a_out[j] = tok;
+    commit_output_token(sp, tok);
+    sp->dry_hits += dry_hits_step[j];
+    if (spec_is_stop(tok, eos, stop, stops, n_stops) || (j + 1u >= rem_tokens)) {
+      final_k = j;
+      break;
+    }
+  }
+  return final_k;
 }
 
 /* Greedy decoding with the MTP head drafting D tokens per step (GPU).
@@ -1758,6 +2138,9 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
   mtp_qdist qnode[16];
   const char *reje = getenv("IE_SPEC_REJ");
   const int rej_on = lg != NULL && !(reje && reje[0] == '0') && sample_k(sp, V) <= 1024u;
+  const int accept_mode = spec_resolve_accept(sp, rej_on);
+  const int rej_active = rej_on && accept_mode != SPEC_ACCEPT_EXACT;
+  const float draft_top_p = spec_resolve_draft_top_p(sp);
   uint64_t drng = (sp->rng ^ 0x9E3779B97F4A7C15ull) | 1ull;
   /* IE_TREE_DUMP=FILE (debug, with --dflash and IE_DFLASH_AUTO=0): each step also runs the whole MTP chain (D drafts,
    * no pmin cut) and writes both drafters' candidates: "S P tP", "M d p ..." (the MTP chain and its probabilities),
@@ -1890,7 +2273,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
     if (dsm) {
       static int ds_prob_env = -1;
       if (ds_prob_env < 0) ds_prob_env = !(getenv("IE_DS_PROB") && getenv("IE_DS_PROB")[0] == '0');
-      const int use_ds_prob = ds_prob_env && rej_on && sp && sp->temp > 0.0f;
+      const int use_ds_prob = ds_prob_env && rej_active && sp && sp->temp > 0.0f;
       ds_prob_nd = 0u;
       /* R31: O(1) SAM Pre-Check - skip ds_draft (0.00 ms GPU!) on strong exact suffix match */
       uint32_t sam_ml = 0u, sam_ld[16];
@@ -1968,7 +2351,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
             if (!dss.out_n[j]) break;
             nd = j + 1u;
             ds_last_ent[j] = dss.out_entropy[j];
-            const uint32_t qn = dss.out_n[j] <= QDIST_MAX ? dss.out_n[j] : QDIST_MAX;
+            const uint32_t qn = dss.out_n[j] <= 32u ? dss.out_n[j] : 32u;
             double qsum = 0.0;
             for (uint32_t c = 0; c < qn; c++) qsum += (double)dss.out_q[j][c];
             if (qsum > 0.0 && isfinite(qsum)) {
@@ -2050,13 +2433,31 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
       if (max_tn >= 2u && b->tree_ok(b, P, max_tn)) {
         const uint32_t hr0 = hrow;
         hrow = 0;
-        mtp_draft_tree(b, m, g, sp, V, rej_on, &drng, out, n, P, k, hr0, tP, D, max_tn, lk_on, lk_min, lk_long,
+        mtp_draft_tree(b, m, g, sp, V, rej_active, &drng, out, n, P, k, hr0, tP, D, max_tn, lk_on, lk_min, lk_long,
                        lk_agree, lk_max, pmin, mtp_pb, mtp_pc, mtp_pd, sp->cv, sp->ci, d, &nd, tk, tpar, &tree_n,
                        qnode, &lk_n);
         goto verify;
       }
     }
-    if (!use_df || df_auto || tdump) { /* (1) the MTP catch-up and its first draft (DFlash: the KV cache only) */
+    const int mtp_stoch = !use_df && !tdump && rej_active && sp && sp->temp > 0.0f && b->topk;
+    const uint32_t mtp_sk = mtp_stoch ? (sample_k(sp, V) > IE_QDIST_MAX ? IE_QDIST_MAX
+                                         : (sample_k(sp, V) < 8u ? 8u : sample_k(sp, V))) : 0u;
+    const float mtp_stoch_pmin = getenv("IE_MTP_STOCH_PMIN") ? (float)atof(getenv("IE_MTP_STOCH_PMIN")) : 0.0f;
+    float muv[IE_QDIST_MAX], mup[IE_QDIST_MAX];
+    uint32_t mci[IE_QDIST_MAX];
+    if (mtp_stoch) {
+      b->copy_rows(b, g->mtp_h, 0, g->h_out, hrow, k + 1u);
+      hrow = 0;
+      graph_mtp_tr(g)->on = 0;
+      const uint32_t mk_got = mtp_run_topk_k(b, m, g, &out[P - k], k + 1u, P - k, 0, k, 1u, mtp_sk, muv, mci, mup);
+      if (mtp_stoch_pmin <= 0.0f || mup[0] >= mtp_stoch_pmin) {
+        spec_qdist_from_scores(sp, V, draft_top_p, muv, mci, mk_got, &qnode[0]);
+        if (qnode[0].n > 0u) {
+          d[1] = qnode[0].id[spec_qdist_draw(&qnode[0], &drng)];
+          nd = 1u;
+        }
+      }
+    } else if (!use_df || df_auto || tdump) { /* (1) the MTP catch-up and its first draft (DFlash: the KV cache only) */
       b->copy_rows(b, g->mtp_h, 0, g->h_out, hrow, k + 1);
       hrow = 0;
       b->run(b, use_df && !tdump ? 4 : 1, &out[P - k], k + 1, P - k, 0, tk, pr);
@@ -2075,7 +2476,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
       fprintf(tdump, "\n");
     }
     if (use_df) {
-      nd = df_draft(b, m, g, sp, tP, P, df_n, d, df_pmin);
+      nd = df_draft(b, m, g, sp, V, tP, P, df_n, d, df_pmin, rej_active && !tdump, &drng, draft_top_p, qnode);
       const uint32_t lk0 = lk_n;
       if (tdump) {
         if (getenv("IE_DF_RAW") && getenv("IE_DF_RAW")[0]) { /* debug: the drafter's full logits, rows 1 .. df_n */
@@ -2103,8 +2504,14 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
         uint32_t ml = 0, ld[16];
         const uint32_t nl = lookup_draft(out, n, lk_max, ld, &ml);
         if (nl > lk_agree && ml >= lk_min && !memcmp(d + 1, ld + 1, lk_agree * sizeof *d)) {
-          if ((ml >= lk_long && nl >= nd) || (nl > nd && !memcmp(d + 1, ld + 1, nd * sizeof *d))) {
-            for (uint32_t j = 1; j <= nl; j++) d[j] = ld[j];
+          const int rep_a = (ml >= lk_long && nl >= nd);
+          const int ext_b = (!rep_a && nl > nd && !memcmp(d + 1, ld + 1, nd * sizeof *d));
+          if (rep_a || ext_b) {
+            const uint32_t keep_q = rep_a ? lk_agree : nd;
+            for (uint32_t j = 1; j <= nl; j++) {
+              d[j] = ld[j];
+              if (j > keep_q) qnode[j - 1u].n = 0u; /* deterministic lookup substitution -> exact point-mass */
+            }
             nd = nl, lk_n++;
           }
         }
@@ -2115,6 +2522,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
         if (b->tree_ok(b, P, tn > 2u ? tn : 2u)) {
           if (tn > (tr_vc ? 1u : nd + 1u)) { /* with the cost cut, the tree (it may be smaller than the chain) */
             tree_n = tn;
+            memset(qnode, 0, sizeof qnode);
             for (uint32_t j = 0; j < tn; j++) tk[j] = ttok[j];
           } else if (tr_vc)
             nd = 0; /* no draft is worth its verify time */
@@ -2122,7 +2530,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
       }
       goto verify;
     }
-    if (pr[k] >= pmin) d[1] = model_draft_tok(m, tk[k]), nd = 1;
+    if (!mtp_stoch && pr[k] >= pmin) d[1] = model_draft_tok(m, tk[k]), nd = 1;
     /* Prompt lookup (IE_LOOKUP, default on): an earlier place in the text
      * that ends like the text now (a match of ml >= lk_min tokens) gives up
      * to lk_max drafts: its next tokens. A verify of 16 tokens costs about
@@ -2139,18 +2547,30 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
     if (nl && LK_DIFF()) nl = 0;
     for (uint32_t j = 2; j <= D && nd == j - 1; j++) { /* (2) */
       if (nl && ml >= lk_long && nd >= lk_agree) { /* (a) */
-        for (uint32_t i = nd + 1; i <= nl; i++) d[i] = ld[i];
+        for (uint32_t i = nd + 1; i <= nl; i++) d[i] = ld[i], qnode[i - 1u].n = 0u;
         nd = nl, lk_n++;
         goto verify;
       }
       b->copy_rows(b, g->mtp_h, 0, g->mtp_g, j == 2 ? k : 0, 1);
-      b->run(b, 1, &d[j - 1], 1, P + j - 1, 0, tk, pr);
-      if (pr[0] >= pmin) d[j] = model_draft_tok(m, tk[0]), nd = j;
+      if (mtp_stoch) {
+        graph_mtp_tr(g)->on = 0;
+        const uint32_t mk_got = mtp_run_topk_k(b, m, g, &d[j - 1], 1u, P + j - 1u, 1, 0u, 1u, mtp_sk, muv, mci, mup);
+        if (mtp_stoch_pmin <= 0.0f || mup[0] >= mtp_stoch_pmin) {
+          spec_qdist_from_scores(sp, V, draft_top_p, muv, mci, mk_got, &qnode[j - 1u]);
+          if (qnode[j - 1u].n > 0u) {
+            d[j] = qnode[j - 1u].id[spec_qdist_draw(&qnode[j - 1u], &drng)];
+            nd = j;
+          }
+        }
+      } else {
+        b->run(b, 1, &d[j - 1], 1, P + j - 1, 0, tk, pr);
+        if (pr[0] >= pmin) d[j] = model_draft_tok(m, tk[0]), nd = j;
+      }
       if (nl && LK_DIFF()) nl = 0;
     }
 #undef LK_DIFF
     if (nl > nd && nd >= lk_agree) { /* (b) */
-      for (uint32_t i = nd + 1; i <= nl; i++) d[i] = ld[i];
+      for (uint32_t i = nd + 1; i <= nl; i++) d[i] = ld[i], qnode[i - 1u].n = 0u;
       nd = nl, lk_n++;
     }
   verify: /* (3) lossless target verification + incremental DRY history commit */
@@ -2175,7 +2595,7 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
       for (;;) {
         uint32_t tok = a[cur], c = 0;
         const int force_end = reasoning_exhausted(sp);
-        if (lg && rej_on && !force_end) {
+        if (lg && rej_active && !force_end) {
           uint32_t ctok[16], cnode[16], nc = 0;
           for (uint32_t y = cur + 1u; y < tree_n; y++)
             if (tpar[y] == cur) ctok[nc] = tk[y], cnode[nc] = y, nc++;
@@ -2223,29 +2643,25 @@ uint32_t spec_generate(backend *b, const model *m, const graph *g, uint32_t *out
       const int cands = lg && gpu_cands(sp, b, g, 0, nd + 1, V, sp->cv, sp->ci);
       const uint32_t lst = g->bufs[g->logits].stride / 4u;
       if (lg && !cands) b->read_rows(b, g->logits, 0, nd + 1, lg);
-      k = 0;
-      for (uint32_t j = 0; j <= nd; j++) {
-        uint32_t acc_c = 0;
-        if (reasoning_exhausted(sp)) {
-          a[j] = sp->reasoning_end_plus_one - 1u;
-          acc_c = (j < nd && a[j] == d[j + 1]) ? (j + 1u) : 0u;
-        } else if (lg && rej_on) {
-          const uint32_t ctok = j < nd ? d[j + 1] : 0u;
-          const uint32_t cid1 = j + 1u;
-          a[j] = spec_rej_step(sp, sp->cv + (size_t)j * KS, sp->ci + (size_t)j * KS, KS, cands,
-                               lg ? lg + (size_t)j * lst : NULL, V, &qnode[j], &ctok, &cid1, j < nd ? 1u : 0u, &acc_c);
-        } else if (lg) {
-          a[j] = cands ? sample_cands(sp, sp->cv + (size_t)j * KS, sp->ci + (size_t)j * KS, KS)
-                       : sample(sp, lg + (size_t)j * lst, V);
-          acc_c = (j < nd && a[j] == d[j + 1]) ? (j + 1u) : 0u;
-        } else {
-          acc_c = (j < nd && a[j] == d[j + 1]) ? (j + 1u) : 0u;
+      if (lg) {
+        k = spec_verify_chain(sp, V, accept_mode, nd, d + 1, qnode, sp->cv, sp->ci, KS, cands, lg, lst, a, stops,
+                              n_stops, eos, stop, total > n ? total - n : 0u);
+      } else {
+        k = 0;
+        for (uint32_t j = 0; j <= nd; j++) {
+          uint32_t acc_c = 0;
+          if (reasoning_exhausted(sp)) {
+            a[j] = sp->reasoning_end_plus_one - 1u;
+            acc_c = (j < nd && a[j] == d[j + 1]) ? (j + 1u) : 0u;
+          } else {
+            acc_c = (j < nd && a[j] == d[j + 1]) ? (j + 1u) : 0u;
+          }
+          const uint32_t tok = a[j];
+          commit_output_token(sp, tok);
+          int st = (stop && (int64_t)tok == eos) || (n + j + 1u >= total);
+          for (uint32_t s = 0; s < n_stops; s++) st |= stops[s] >= 0 && (int64_t)tok == stops[s];
+          if (st || j == nd || !acc_c) { k = j; break; }
         }
-        const uint32_t tok = a[j];
-        commit_output_token(sp, tok);
-        int st = (stop && (int64_t)tok == eos) || (n + j + 1u >= total);
-        for (uint32_t s = 0; s < n_stops; s++) st |= stops[s] >= 0 && (int64_t)tok == stops[s];
-        if (st || j == nd || !acc_c) { k = j; break; }
       }
     }
     sample_ms += now_ms() - ts0;
@@ -3856,6 +4272,7 @@ void gen_run(gen_ctx *c, const uint32_t *prompt, uint32_t n_prompt, const gen_pa
   sampler *sp = &c->sp;
   const uint32_t V = model_vocab(c->m);
   sp->temp = p->temp, sp->top_p = p->top_p, sp->top_k = p->top_k;
+  sp->spec_accept = p->spec_accept, sp->draft_top_p = p->draft_top_p;
   sp->dry_mult = p->temp > 0.0f ? p->dry_mult : 0.0f, sp->dry_base = p->dry_base, sp->dry_allowed = p->dry_allowed;
   sp->dry_reset = p->dry_reset;
   sp->dry_pause_open_plus_one = p->dry_pause_open_plus_one && p->dry_pause_open_plus_one - 1u < V

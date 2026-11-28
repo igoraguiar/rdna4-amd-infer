@@ -44,6 +44,8 @@ typedef struct {
   float dry_mult, dry_base; /* the loop penalty (gen.h); dry_mult 0: off */
   uint32_t dry_allowed;
   float tool_temp; /* a request with tools that sets no temperature (< 0: off, the server default) */
+  int spec_accept;
+  float draft_top_p;
 } options;
 
 static options O = {
@@ -72,6 +74,8 @@ static void usage(void) {
           "  --draft D           MTP drafts per step, 1 to 8 (GPU; default 3 when there is an MTP head:\n"
           "                      --mtp FILE or the model's own, else off; 0: off)\n"
           "  --draft-pmin P      (default 0.6)   --mtp FILE   the MTP head from FILE\n"
+          "  --spec-accept M     speculative verification mode: block (default), rejection, or exact\n"
+          "  --spec-draft-top-p P  draft nucleus cap in (0, 1] (default 1.0)\n"
           "  --lora FILE         Qwen3.5/3.8 GGUF LoRA for the target's FFN and full-attention projections\n"
           "  --mmproj FILE       Qwen3.5/3.8 GGUF vision projector (enables image_url inputs)\n"
           "  --dflash FILE       with --draft: also a DFlash 2 drafter (GGUF); each step uses the faster drafter\n"
@@ -1583,6 +1587,7 @@ static void handle_chat(int fd, const request *r) {
   double v;
   j->gp.seed = num_field(root, "seed", &v) ? (uint64_t)(int64_t)v : (uint64_t)time(NULL) ^ ((uint64_t)fd << 32);
   j->gp.draft = O.draft, j->gp.pmin = O.pmin, j->gp.chunk = O.chunk, j->gp.cache = O.cache;
+  j->gp.spec_accept = O.spec_accept, j->gp.draft_top_p = O.draft_top_p;
   j->gp.stops = STOP_IDS, j->gp.n_stops = 8;
   j->gp.dry_mult = O.dry_mult, j->gp.dry_base = O.dry_base, j->gp.dry_allowed = O.dry_allowed, j->gp.dry_reset = THINK_END_ID;
   if (num_field(root, "dry_multiplier", &v)) j->gp.dry_mult = v > 0 ? (float)v : 0.0f;
@@ -1790,6 +1795,13 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--ctx")) O.ctx = (uint32_t)atoi(ARG);
     else if (!strcmp(a, "--draft")) O.draft = (uint32_t)atoi(ARG);
     else if (!strcmp(a, "--draft-pmin")) O.pmin = (float)atof(ARG);
+    else if (!strcmp(a, "--spec-accept")) {
+      const char *m = ARG;
+      if (!strcmp(m, "exact")) O.spec_accept = SPEC_ACCEPT_EXACT;
+      else if (!strcmp(m, "rejection")) O.spec_accept = SPEC_ACCEPT_REJECTION;
+      else if (!strcmp(m, "block")) O.spec_accept = SPEC_ACCEPT_BLOCK;
+      else ie_die("--spec-accept: expected exact, rejection, or block");
+    } else if (!strcmp(a, "--spec-draft-top-p")) O.draft_top_p = (float)atof(ARG);
     else if (!strcmp(a, "--mtp")) O.mtp = ARG;
     else if (!strcmp(a, "--dflash")) O.dflash = ARG;
     else if (!strcmp(a, "--dspark")) O.dspark = ARG;
