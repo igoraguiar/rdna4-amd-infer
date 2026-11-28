@@ -5031,20 +5031,32 @@ KERNEL ie_gdn1(const G float *in, G float *out, G u8 *oq, G float *ring, G float
 #ifdef IE_SALUKI_GDN1P
 #define GDN1P_KERNEL __attribute__((amdgpu_kernel, visibility("protected"))) void ie_saluki_gdn1p
 #define IE_GDN1P_TCAP 8u
+static LDS float gp_q[IE_GDN1P_TCAP][128], gp_k[IE_GDN1P_TCAP][128], gp_v[IE_GDN1P_TCAP][128], gp_r[IE_GDN1P_TCAP][8],
+    gp_bd[IE_GDN1P_TCAP][2], gp_px[2][128], gp_po[2][128], gp_d[IE_GDN1P_TCAP][128];
 #else
 #define GDN1P_KERNEL KERNEL ie_gdn1p
 #define IE_GDN1P_TCAP 16u
-#endif
 static LDS float gp_q[IE_GDN1P_TCAP][128], gp_k[IE_GDN1P_TCAP][128], gp_v[IE_GDN1P_TCAP][128], gp_r[IE_GDN1P_TCAP][8],
-    gp_bd[IE_GDN1P_TCAP][2], gp_px[2][128], gp_po[2][128], gp_d[IE_GDN1P_TCAP][128];
-/* GDN1P_FUSE (default 1; not for a tree verify): one sweep over the state per token instead of two. Token t + 1's decay
- * and k sum need only the state after token t's update, so the sweep that updates the state for token t and sums its
- * output also applies token t + 1's decay and sums its k product: two independent chains per sweep and one barrier per
- * token (gp_px2 / gp_po2 alternate between tokens). Each value takes the same operations in the same order. */
+    gp_bd[IE_GDN1P_TCAP][2];
+/* Union fused (!tr) and unfused (tr) partial-product buffers, and reuse gp_v[t][j] in place for tree delta gp_d[t][j]
+ * after reading gp_v[t][j], dropping LDS from 39,552 B to 29,312 B (<= 32 KiB = 4 WGs/WGP on gfx1100). */
+static LDS union {
+  struct {
+    float px2[2][2][128], po2[2][2][128];
+  } f;
+  struct {
+    float px[2][128], po[2][128];
+  } u;
+} gp_u;
+#define gp_px2 gp_u.f.px2
+#define gp_po2 gp_u.f.po2
+#define gp_px gp_u.u.px
+#define gp_po gp_u.u.po
+#define gp_d gp_v
+#endif
 #ifndef GDN1P_FUSE
 #define GDN1P_FUSE 1
 #endif
-static LDS float gp_px2[2][2][128], gp_po2[2][2][128];
 #include "ie_gdn_lazy.inc"
 GDN1P_KERNEL(const G float *in, G float *out, G u8 *oq, G float *ring, G float *S, const G float *cw, const G float *dtb,
                 const G float *sa, const G float *nw, u32 pos, u32 cd, u32 nk, u32 nv, float eps, u32 T, u32 is, u32 os,
@@ -5062,22 +5074,61 @@ GDN1P_KERNEL(const G float *in, G float *out, G u8 *oq, G float *ring, G float *
   c = wfrom = 0u;
   rw = ns = 1u;
 #endif
-  const u32 h = wgid(), t0 = tid(), j = t0 & 127u, half = t0 >> 7, kh = h % nk, w = t0 >> 5, inner = nv * 128u;
+  const u32 h = wgid(), t0 = tid(), j = t0 & 127u, half = t0 >> 7, kh = h % nk, w = t0 >> 5, l = lane(), inner = nv * 128u;
   const unsigned long slot = (unsigned long)nv * 16384u, own = (unsigned long)h * 16384u + half * 64u * 128u + j;
   const u32 ca = half ? nk * 128u + kh * 128u + j : kh * 128u + j, cv = 2u * nk * 128u + h * 128u + j;
   G float *S_slot_own = S + c * slot + own;
   float st[64];
   for (u32 ii = 0; ii < 64u; ii++) st[ii] = (pos || lazy_mask) ? S_slot_own[ii * 128u] : 0.0f;
-  ie_gdn_lazy_apply(st, S_slot_own, lazy_rec, lazy_mask, rls, r_idx, nv, h, half, j, T > 0u && wfrom == 0u);
-  /* conv + SiLU of every token; the sums of squares per wave */
-#pragma unroll 4
-  for (u32 t = 0; t < T; t++) {
-    const float a = tr ? conv_ch_tr(in, is, ring, cw, ca, t, pos, cd, tr) : conv_ch(in, is, ring, cw, ca, t, pos, cd, 0);
-    const float vv = half ? 0.0f : tr ? conv_ch_tr(in, is, ring, cw, cv, t, pos, cd, tr) : conv_ch(in, is, ring, cw, cv, t, pos, cd, 0);
-    const float ss = wave_sum_all(a * a);
-    if (lane() == 0u) gp_r[t][w] = ss;
-    if (half) gp_k[t][j] = a; else gp_q[t][j] = a;
-    if (!half) gp_v[t][j] = vv;
+  /* conv + SiLU of every token ahead of lazy replay so S_slot_own global loads stay in flight across Phase 1 */
+  if (!tr) {
+    const f32x4 w_ca = *(const G f32x4 *)(cw + ca * 4u);
+    const f32x4 w_cv = !half ? *(const G f32x4 *)(cw + cv * 4u) : (f32x4){0.0f, 0.0f, 0.0f, 0.0f};
+    float h0_a = pos >= 3u ? ring[((pos - 3u) & (GDN_RING - 1u)) * cd + ca] : 0.0f;
+    float h1_a = pos >= 2u ? ring[((pos - 2u) & (GDN_RING - 1u)) * cd + ca] : 0.0f;
+    float h2_a = pos >= 1u ? ring[((pos - 1u) & (GDN_RING - 1u)) * cd + ca] : 0.0f;
+    float h0_v = (!half && pos >= 3u) ? ring[((pos - 3u) & (GDN_RING - 1u)) * cd + cv] : 0.0f;
+    float h1_v = (!half && pos >= 2u) ? ring[((pos - 2u) & (GDN_RING - 1u)) * cd + cv] : 0.0f;
+    float h2_v = (!half && pos >= 1u) ? ring[((pos - 1u) & (GDN_RING - 1u)) * cd + cv] : 0.0f;
+    for (u32 t = 0; t < T; t++) {
+      const float xa = in[t * is + ca];
+      if (rw && h == kh) ring[((pos + t) & (GDN_RING - 1u)) * cd + ca] = xa;
+      float acc_a = h0_a * w_ca.x;
+      acc_a = __builtin_fmaf(h1_a, w_ca.y, acc_a);
+      acc_a = __builtin_fmaf(h2_a, w_ca.z, acc_a);
+      acc_a = __builtin_fmaf(xa, w_ca.w, acc_a);
+      h0_a = h1_a; h1_a = h2_a; h2_a = xa;
+      const float a = acc_a / (1.0f + __builtin_expf(-acc_a));
+      float vv = 0.0f;
+      if (!half) {
+        const float xv = in[t * is + cv];
+        if (rw) ring[((pos + t) & (GDN_RING - 1u)) * cd + cv] = xv;
+        float acc_v = h0_v * w_cv.x;
+        acc_v = __builtin_fmaf(h1_v, w_cv.y, acc_v);
+        acc_v = __builtin_fmaf(h2_v, w_cv.z, acc_v);
+        acc_v = __builtin_fmaf(xv, w_cv.w, acc_v);
+        h0_v = h1_v; h1_v = h2_v; h2_v = xv;
+        vv = acc_v / (1.0f + __builtin_expf(-acc_v));
+      }
+      const float ss = wave_sum_all(a * a);
+      if (l == 0u) gp_r[t][w] = ss;
+      if (half) gp_k[t][j] = a; else gp_q[t][j] = a;
+      if (!half) gp_v[t][j] = vv;
+    }
+  } else {
+    for (u32 t = 0; t < T; t++) {
+      const float a = conv_ch_tr(in, is, ring, cw, ca, t, pos, cd, tr);
+      const float vv = half ? 0.0f : conv_ch_tr(in, is, ring, cw, cv, t, pos, cd, tr);
+      const float ss = wave_sum_all(a * a);
+      if (l == 0u) gp_r[t][w] = ss;
+      if (half) gp_k[t][j] = a; else gp_q[t][j] = a;
+      if (!half) gp_v[t][j] = vv;
+    }
+    if (rw)
+      for (u32 t = 0; t < T; t++) {
+        if (h == kh) ring[((pos + t) & (GDN_RING - 1u)) * cd + ca] = in[t * is + ca];
+        if (!half) ring[((pos + t) & (GDN_RING - 1u)) * cd + cv] = in[t * is + cv];
+      }
   }
   if (t0 < T) { /* thread t: beta and decay of token t */
     const G float *it = in + t0 * is;
@@ -5086,14 +5137,10 @@ GDN1P_KERNEL(const G float *in, G float *out, G u8 *oq, G float *ring, G float *
     const float sp = al > 20.0f ? al : __builtin_logf(1.0f + __builtin_expf(al));
     const float decay = __builtin_expf(sp * sa[h]);
     gp_bd[t0][0] = beta, gp_bd[t0][1] = decay;
-    if (rec && t0) rec[((unsigned long)(t0 - 1u) * nv + h) * GDN_RECF] = decay;
   }
-  if (rw) /* the conv inputs of this launch into the ring (slots no workgroup reads in this launch, as in ie_gdn1) */
-    for (u32 t = 0; t < T; t++) {
-      if (h == kh) ring[((pos + t) & (GDN_RING - 1u)) * cd + ca] = in[t * is + ca];
-      if (!half) ring[((pos + t) & (GDN_RING - 1u)) * cd + cv] = in[t * is + cv];
-    }
   lbarrier();
+  ie_gdn_lazy_apply(st, S_slot_own, lazy_rec, lazy_mask, rls, r_idx, nv, h, half, j, T > 0u && wfrom == 0u);
+  if (rec && t0 > 0u && t0 < T) rec[((unsigned long)(t0 - 1u) * nv + h) * GDN_RECF] = gp_bd[t0][1];
   for (u32 t = 0; t < T; t++) { /* the L2 norm of q and k */
     const float n2 = half ? gp_r[t][4] + gp_r[t][5] + gp_r[t][6] + gp_r[t][7] : gp_r[t][0] + gp_r[t][1] + gp_r[t][2] + gp_r[t][3];
     const float an = (half ? gp_k[t][j] : gp_q[t][j]) * (1.0f / __builtin_sqrtf(n2 + eps));
@@ -5103,14 +5150,34 @@ GDN1P_KERNEL(const G float *in, G float *out, G u8 *oq, G float *ring, G float *
     } else gp_q[t][j] = an;
   }
   lbarrier();
+#define GDN1P_SWEEP1_BCAST(KT0, KT1, QT0, QT1, WR)                                                                        \
+  do {                                                                                                                    \
+    for (u32 ii = 0; ii < 32u; ii++) {                                                                                    \
+      st[ii] += gdn_bcast_lane(KT0, ii) * delta;                                                                          \
+      if (WR) Sw[ii * 128u] = st[ii];                                                                                     \
+      po += st[ii] * gdn_bcast_lane(QT0, ii);                                                                             \
+    }                                                                                                                     \
+    for (u32 ii = 0; ii < 32u; ii++) {                                                                                    \
+      st[32u + ii] += gdn_bcast_lane(KT1, ii) * delta;                                                                    \
+      if (WR) Sw[(32u + ii) * 128u] = st[32u + ii];                                                                       \
+      po += st[32u + ii] * gdn_bcast_lane(QT1, ii);                                                                       \
+    }                                                                                                                     \
+  } while (0)
 #if GDN1P_FUSE && !defined(IE_SALUKI_GDN1P)
   if (!tr) { /* see GDN1P_FUSE */
     float pk = 0.0f;
     {
       const float decay = gp_bd[0][1];
-      for (u32 ii = 0; ii < 64u; ii++) {
+      const float k00 = gp_k[0][half * 64u + l], k01 = gp_k[0][half * 64u + 32u + l];
+#pragma unroll
+      for (u32 ii = 0; ii < 32u; ii++) {
         st[ii] = st[ii] * decay;
-        pk += st[ii] * gp_k[0][half * 64u + ii];
+        pk += st[ii] * gdn_bcast_lane(k00, ii);
+      }
+#pragma unroll
+      for (u32 ii = 0; ii < 32u; ii++) {
+        st[32u + ii] = st[32u + ii] * decay;
+        pk += st[32u + ii] * gdn_bcast_lane(k01, ii);
       }
     }
     gp_px2[0][half][j] = pk;
@@ -5123,20 +5190,32 @@ GDN1P_KERNEL(const G float *in, G float *out, G u8 *oq, G float *ring, G float *
       float po = 0.0f, pn = 0.0f;
       G float *Sw = S + ((c + t) % ns) * slot + own;
       const int wr = t >= wfrom && (!rec || t == 0u); /* uniform; with records only token 0's state is kept */
+      const float kt0 = gp_k[t][half * 64u + l], kt1 = gp_k[t][half * 64u + 32u + l];
+      const float qt0 = gp_q[t][half * 64u + l], qt1 = gp_q[t][half * 64u + 32u + l];
       if (t + 1u < T) { /* uniform */
         const float dn = gp_bd[t + 1u][1];
+        const float kn0 = gp_k[t + 1u][half * 64u + l], kn1 = gp_k[t + 1u][half * 64u + 32u + l];
 #define GDN1P_SWEEP2(WR)                                                                                                  \
-  for (u32 ii = 0; ii < 64u; ii++) {                                                                                      \
-    st[ii] += gp_k[t][half * 64u + ii] * delta;                                                                           \
-    if (WR) Sw[ii * 128u] = st[ii];                                                                                       \
-    po += st[ii] * gp_q[t][half * 64u + ii];                                                                              \
-    st[ii] = st[ii] * dn;                                                                                                 \
-    pn += st[ii] * gp_k[t + 1u][half * 64u + ii];                                                                         \
-  }
-        if (GDN_WRSPLIT && wr) GDN1P_SWEEP2(1) else GDN1P_SWEEP2(GDN_WRSPLIT ? 0 : wr)
+  do {                                                                                                                    \
+    for (u32 ii = 0; ii < 32u; ii++) {                                                                                    \
+      st[ii] += gdn_bcast_lane(kt0, ii) * delta;                                                                          \
+      if (WR) Sw[ii * 128u] = st[ii];                                                                                     \
+      po += st[ii] * gdn_bcast_lane(qt0, ii);                                                                             \
+      st[ii] = st[ii] * dn;                                                                                               \
+      pn += st[ii] * gdn_bcast_lane(kn0, ii);                                                                             \
+    }                                                                                                                     \
+    for (u32 ii = 0; ii < 32u; ii++) {                                                                                    \
+      st[32u + ii] += gdn_bcast_lane(kt1, ii) * delta;                                                                    \
+      if (WR) Sw[(32u + ii) * 128u] = st[32u + ii];                                                                       \
+      po += st[32u + ii] * gdn_bcast_lane(qt1, ii);                                                                       \
+      st[32u + ii] = st[32u + ii] * dn;                                                                                   \
+      pn += st[32u + ii] * gdn_bcast_lane(kn1, ii);                                                                       \
+    }                                                                                                                     \
+  } while (0)
+        if (GDN_WRSPLIT && wr) GDN1P_SWEEP2(1); else GDN1P_SWEEP2(GDN_WRSPLIT ? 0 : wr);
 #undef GDN1P_SWEEP2
         gp_px2[b ^ 1u][half][j] = pn;
-      } else if (GDN_WRSPLIT && wr) GDN_SWEEP_UPD(gp_k[t], gp_q[t], 1) else GDN_SWEEP_UPD(gp_k[t], gp_q[t], GDN_WRSPLIT ? 0 : wr)
+      } else if (GDN_WRSPLIT && wr) GDN1P_SWEEP1_BCAST(kt0, kt1, qt0, qt1, 1); else GDN1P_SWEEP1_BCAST(kt0, kt1, qt0, qt1, GDN_WRSPLIT ? 0 : wr);
       gp_po2[b][half][j] = po;
       lbarrier();
       if (!half) gp_q[t][j] = (gp_po2[b][0][j] + gp_po2[b][1][j]) * (1.0f / __builtin_sqrtf(128.0f));
@@ -5154,34 +5233,46 @@ GDN1P_KERNEL(const G float *in, G float *out, G u8 *oq, G float *ring, G float *
       for (u32 m = pa ? tr_anc(tr, pa) : 0u; m; m &= m - 1u) {
         const u32 u = (u32)__builtin_ctz(m);
         const float du = gp_bd[u][1], dl = gp_d[u][j];
-        for (u32 ii = 0; ii < 64u; ii++) {
+        const float ku0 = gp_k[u][half * 64u + l], ku1 = gp_k[u][half * 64u + 32u + l];
+        for (u32 ii = 0; ii < 32u; ii++) {
           st[ii] = st[ii] * du;
-          st[ii] = __builtin_fmaf(gp_k[u][half * 64u + ii], dl, st[ii]);
+          st[ii] = __builtin_fmaf(gdn_bcast_lane(ku0, ii), dl, st[ii]);
+        }
+        for (u32 ii = 0; ii < 32u; ii++) {
+          st[32u + ii] = st[32u + ii] * du;
+          st[32u + ii] = __builtin_fmaf(gdn_bcast_lane(ku1, ii), dl, st[32u + ii]);
         }
       }
     }
+    const float kt0 = gp_k[t][half * 64u + l], kt1 = gp_k[t][half * 64u + 32u + l];
+    const float qt0 = gp_q[t][half * 64u + l], qt1 = gp_q[t][half * 64u + 32u + l];
     float pk = 0.0f;
-    for (u32 ii = 0; ii < 64u; ii++) {
+    for (u32 ii = 0; ii < 32u; ii++) {
       st[ii] = st[ii] * decay;
-      pk += st[ii] * gp_k[t][half * 64u + ii];
+      pk += st[ii] * gdn_bcast_lane(kt0, ii);
     }
+    for (u32 ii = 0; ii < 32u; ii++) {
+      st[32u + ii] = st[32u + ii] * decay;
+      pk += st[32u + ii] * gdn_bcast_lane(kt1, ii);
+    }
+    const float vt = gp_v[t][j];
     gp_px[half][j] = pk;
     lbarrier();
-    const float delta = (gp_v[t][j] - (gp_px[0][j] + gp_px[1][j])) * beta;
+    const float delta = (vt - (gp_px[0][j] + gp_px[1][j])) * beta;
     if (rt && !half) rt[GDN_RECD + j] = delta;
     if (tr && !half) gp_d[t][j] = delta; /* the later nodes' replays */
     float po = 0.0f;
     G float *Sw = S + ((c + t) % ns) * slot + own;
     const int wr = t >= wfrom && (!rec || t == 0u); /* uniform; with records only token 0's state is kept */
-    if (GDN_WRSPLIT && wr) GDN_SWEEP_UPD(gp_k[t], gp_q[t], 1) else GDN_SWEEP_UPD(gp_k[t], gp_q[t], GDN_WRSPLIT ? 0 : wr)
+    if (GDN_WRSPLIT && wr) GDN1P_SWEEP1_BCAST(kt0, kt1, qt0, qt1, 1); else GDN1P_SWEEP1_BCAST(kt0, kt1, qt0, qt1, GDN_WRSPLIT ? 0 : wr);
     gp_po[half][j] = po;
     lbarrier(); /* also: gp_px of this token is read before the next token writes it */
     if (!half) gp_q[t][j] = (gp_po[0][j] + gp_po[1][j]) * (1.0f / __builtin_sqrtf(128.0f));
   }
+#undef GDN1P_SWEEP1_BCAST
   lbarrier();
   /* the gated RMSNorm and the Q8 copy: wave w takes tokens w, w + 8 */
   for (u32 t = w; t < T; t += 8u) {
-    const u32 l = lane();
     float o[4], s[4];
     for (u32 q = 0; q < 4u; q++) o[q] = gp_q[t][32u * q + l], s[q] = wave_sum_all(o[q] * o[q]);
     const float n3 = s[0] + s[1] + s[2] + s[3];
@@ -5194,6 +5285,13 @@ GDN1P_KERNEL(const G float *in, G float *out, G u8 *oq, G float *ring, G float *
     }
   }
 }
+#ifndef IE_SALUKI_GDN1P
+#undef gp_px2
+#undef gp_po2
+#undef gp_px
+#undef gp_po
+#undef gp_d
+#endif
 #undef GDN1P_KERNEL
 #undef IE_GDN1P_TCAP
 #endif /* !IE_MEGA */

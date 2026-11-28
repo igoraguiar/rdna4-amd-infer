@@ -43,22 +43,33 @@
  *      after L4401 saves 8 KiB if Phase 1 is changed as above.)
  */
 
+static inline float gdn_bcast_lane(float v, u32 src_lane) {
+  return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), src_lane));
+}
+
 static inline void ie_gdn_lazy_apply(float st[64], G float *S_slot_own, const G float *lazy_rec, u32 lazy_mask,
                                      unsigned long rls, u32 r_idx, u32 nv, u32 h, u32 half, u32 j, int will_write_t0) {
   if (!lazy_mask || !lazy_rec) return;
+  const u32 l = lane();
   const G float *rp = lazy_rec + (unsigned long)r_idx * rls;
   for (u32 mk_ = lazy_mask; mk_; mk_ &= mk_ - 1u) {
     const u32 t = (u32)__builtin_ctz(mk_) - 1u;
     const G float *r = rp + ((unsigned long)t * nv + h) * GDN_RECF;
     const float decay = r[0], delta = r[GDN_RECD + j];
-    const G float *k = r + GDN_RECK + half * 64u;
-    for (u32 ii = 0; ii < 64u; ii++) {
+    const float kl0 = r[GDN_RECK + half * 64u + l];
+    const float kl1 = r[GDN_RECK + half * 64u + 32u + l];
+#pragma unroll
+    for (u32 ii = 0; ii < 32u; ii++) {
       st[ii] = st[ii] * decay;
-      st[ii] = __builtin_fmaf(k[ii], delta, st[ii]);
+      st[ii] = __builtin_fmaf(gdn_bcast_lane(kl0, ii), delta, st[ii]);
+    }
+#pragma unroll
+    for (u32 ii = 0; ii < 32u; ii++) {
+      st[32u + ii] = st[32u + ii] * decay;
+      st[32u + ii] = __builtin_fmaf(gdn_bcast_lane(kl1, ii), delta, st[32u + ii]);
     }
   }
   if (!will_write_t0) {
     for (u32 ii = 0; ii < 64u; ii++) S_slot_own[ii * 128u] = st[ii];
   }
-  barrier();
 }
