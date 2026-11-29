@@ -71,3 +71,48 @@ static inline f8 pair_probe(ie11_b8 ah, ie11_b8 bh, f8 c) {
   return ie11_wmma_bf16_pair(ah, al, bh, bl, c);
 }
 BRIDGE_FLOAT(wmma_bf16_pair_bridge, __bf16, ie11_b8, pair_probe, as_bfloat)
+
+/* Chained-native FP16 accumulation, mirroring the hd=72 attention's PV loop
+ * (engine/kernels/ie_vision_attn_hd72.inc): five accumulators, one per
+ * head-dim tile, start in the native layout and are fed straight back as `c`
+ * through `steps` v_wmma calls with no ie11_wmma_f16 round trip in between;
+ * each column is rescaled between steps the way online softmax does, and the
+ * result is canonicalised once at the end. Tile 4 zero-pads A rows 8..15 like
+ * the padded 5th V tile, every step uses a different B, and every tile a
+ * different A, so nothing can be CSE'd. mode bit 0 runs the identical loop
+ * through the bridge (canonical accumulator) so the host can compare the two
+ * bit for bit; mode bit 1 selects a nonzero initial accumulator. */
+K void wmma_f16_chain(const G _Float16 *a, const G _Float16 *bt, G float *out,
+                      unsigned steps, unsigned mode) {
+  const unsigned l = __builtin_amdgcn_workitem_id_x(), g = l / 16u, col = l % 16u;
+  ie11_f8 o[5];
+  for (unsigned t = 0; t < 5; t++) {
+    ie11_f8 c = {0.0f};
+    if (mode & 2u) for (unsigned v = 0; v < 8; v++) c[v] = (float)((int)(8u * g + v) * 17 - (int)col * 3);
+    o[t] = (mode & 1u) ? c : __builtin_bit_cast(ie11_f8, ie11_to_native(__builtin_bit_cast(ie11_i8, c)));
+  }
+#pragma clang loop unroll(disable)
+  for (unsigned s = 0; s < steps; s++) {
+    const float rsc = 1.0f + (float)(s + 1u) * (float)(col + 1u) / 128.0f;
+    ie11_h8 bv;
+    for (unsigned v = 0; v < 8; v++) {
+      bv[v] = bt[col * 16u + ((8u * g + v + 5u * s) & 15u)];
+      o[0][v] *= rsc; o[1][v] *= rsc; o[2][v] *= rsc; o[3][v] *= rsc; o[4][v] *= rsc;
+    }
+    const ie11_h16 br = ie11_rep_16(bv);
+#pragma unroll
+    for (unsigned t = 0; t < 5; t++) {
+      ie11_h8 av;
+      for (unsigned v = 0; v < 8; v++)
+        av[v] = (t == 4u && col >= 8u) ? (_Float16)0 : a[((col + 3u * t) & 15u) * 16u + 8u * g + v];
+      const ie11_h16 ar = ie11_rep_16(av);
+      if (mode & 1u) o[t] = ie11_wmma_f16_pa(ar, br, o[t]);
+      else o[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ar, br, o[t]);
+    }
+    __builtin_amdgcn_sched_barrier(0);
+  }
+  for (unsigned t = 0; t < 5; t++) {
+    const ie11_f8 c = (mode & 1u) ? o[t] : __builtin_bit_cast(ie11_f8, ie11_from_native(__builtin_bit_cast(ie11_i8, o[t])));
+    for (unsigned v = 0; v < 8; v++) out[t * 256u + (8u * g + v) * 16u + col] = c[v];
+  }
+}

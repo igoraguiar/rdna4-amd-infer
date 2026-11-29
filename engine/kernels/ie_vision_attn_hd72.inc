@@ -15,8 +15,9 @@
  * attention is fully bidirectional (all N keys) with a single 1/sqrt(hd) scale
  * folded into Q (x LOG2_E so softmax uses exp2).
  *
- * Geometry: BQ=128 (8 waves x 16 Q rows), BK=64, 22,784 B LDS, 121 VGPR
- * (2 WGs/CU). Grid: ((N + 127) / 128, nh, 1), Block: (256, 1, 1).
+ * Geometry: BQ=128 (8 waves x 16 Q rows), BK=64, 22,784 B LDS, 144 VGPR
+ * (1 WG/CU) on gfx1100, 115 VGPR (2 WGs/CU, LDS-bound) on gfx1201. Grid:
+ * ((N + 127) / 128, nh, 1), Block: (256, 1, 1).
  *
  * LDS layout / bank conflicts. A lane reads one 16 B fragment per WMMA tile, so
  * a 16-lane gather spans 64 bank slots over the 32 banks of a wavefront: 2-way
@@ -43,7 +44,7 @@ typedef struct {
 } vis72_attn_lds_t;
 
 static LDS vis72_attn_lds_t vis72_attn_lds __attribute__((aligned(16)));
-_Static_assert(sizeof(vis72_attn_lds_t) == 22784u, "vis72_attn_lds_t must be 22,784 B (2 WGs/CU)");
+_Static_assert(sizeof(vis72_attn_lds_t) == 22784u, "vis72_attn_lds_t must be 22,784 B (two fit in 64 KB LDS)");
 
 /* ---- WMMA fragment layouts -------------------------------------------------
  * gfx1201: the gfx12 builtins take and return the lane-local fragments the LDS
@@ -55,18 +56,26 @@ _Static_assert(sizeof(vis72_attn_lds_t) == 22784u, "vis72_attn_lds_t must be 22,
  * Two placements are used here:
  *   - Q fragments and the softmax P fragment are replicated once per use and
  *     then handed to every tile of the QK / PV chain (vis72_rep).
- *   - The QK accumulator stays in the native gfx11 layout across the whole
- *     5-tile reduction and is canonicalised once (vis72_qk_acc/vis72_qk_out),
- *     which removes 4 x 16 shuffles per 16-key step.
- * The PV accumulators are deliberately left canonical: they live across every
- * key tile, so keeping them native would remove another 80 shuffles per step,
- * but on gfx1100 that produces zeros in every odd head dim of the padded 5th
- * tile. QK's accumulator is single-use per key tile, so it has no such
- * exposure. See handoff/2026-11-29-14-27-02-gfx1100-qwen3vl-hd72-attn-lds-native-acc.md.
+ *   - Both accumulators stay in the native gfx11 layout across their whole
+ *     reduction chains and are canonicalised once (vis72_qk_out, vis72_o_out),
+ *     which removes 4 x 16 shuffles per 16-key step from QK and 5 x 16 from PV.
+ *   The canonicalisation is a lane shuffle (ds_bpermute) and so needs every
+ *   lane of the wave active: vis72_o_out runs before the epilogue's divergent
+ *   `q_out < N` / `hl_o == 0` guards. Canonicalising o[4] inside the latter
+ *   (the natural-looking placement) reads lanes 16..31 of the high half-wave
+ *   from stale scratch and zeroes every odd head dim of the padded 5th tile
+ *   (cos_sim 0.9870 vs CPU; reproduced and fixed here). The chained native
+ *   accumulation itself is bit-exact: see the `--chain` case in
+ *   tools/wmma_gfx1100_check.c. Keeping the five accumulators in aligned
+ *   v_wmma tuples for the whole key loop costs 121 -> 144 VGPR on gfx1100
+ *   (1 WG/CU), which is not measurable in kernel time; gfx1201 code is
+ *   unchanged (115 VGPR).
+ *   See handoff/2026-11-29-14-27-02-gfx1100-qwen3vl-hd72-attn-lds-native-acc.md.
  */
 #if defined(__gfx1100__)
 typedef ie11_h16 vis72_afrag;  /* replicated WMMA A/B operand */
 typedef ie11_f8 vis72_qk_acc;  /* native gfx11 accumulator layout */
+typedef ie11_f8 vis72_o_acc;   /* ditto, for the 5 PV accumulators */
 
 static inline __attribute__((always_inline)) vis72_afrag vis72_rep(vis_r14_h8 v) {
   return ie11_rep_16(v);
@@ -77,25 +86,29 @@ static inline __attribute__((always_inline)) vis_r14_f8 vis72_qk_out(vis72_qk_ac
 static inline __attribute__((always_inline)) vis72_qk_acc vis72_qk_mma(vis72_afrag a, vis72_afrag b, vis72_qk_acc c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 }
-static inline __attribute__((always_inline)) vis_r14_f8 vis72_pv_mma(vis72_afrag a, vis72_afrag b, vis_r14_f8 c) {
-  const ie11_f8 d = ie11_wmma_f16_pa(a, b, __builtin_bit_cast(ie11_f8, c));
-  return __builtin_bit_cast(vis_r14_f8, d);
+static inline __attribute__((always_inline)) vis_r14_f8 vis72_o_out(vis72_o_acc a) {
+  return __builtin_bit_cast(vis_r14_f8, ie11_from_native(__builtin_bit_cast(ie11_i8, a)));
+}
+static inline __attribute__((always_inline)) vis72_o_acc vis72_pv_mma(vis72_afrag a, vis72_afrag b, vis72_o_acc c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 }
 #else
 typedef vis_r14_h8 vis72_afrag;
 typedef vis_r14_f8 vis72_qk_acc;
+typedef vis_r14_f8 vis72_o_acc;
 
 static inline __attribute__((always_inline)) vis72_afrag vis72_rep(vis_r14_h8 v) { return v; }
 static inline __attribute__((always_inline)) vis_r14_f8 vis72_qk_out(vis72_qk_acc a) { return a; }
 static inline __attribute__((always_inline)) vis72_qk_acc vis72_qk_mma(vis72_afrag a, vis72_afrag b, vis72_qk_acc c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
 }
-static inline __attribute__((always_inline)) vis_r14_f8 vis72_pv_mma(vis72_afrag a, vis72_afrag b, vis_r14_f8 c) {
+static inline __attribute__((always_inline)) vis_r14_f8 vis72_o_out(vis72_o_acc a) { return a; }
+static inline __attribute__((always_inline)) vis72_o_acc vis72_pv_mma(vis72_afrag a, vis72_afrag b, vis72_o_acc c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
 }
 #endif
 #define VIS72_QK_ZERO ((vis72_qk_acc)(0.0f))
-#define VIS72_O_ZERO  ((vis_r14_f8)(0.0f))
+#define VIS72_O_ZERO  ((vis72_o_acc)(0.0f))
 
 /* Load a BK=64 key tile and its transposed V^T into LDS, padding dims 72..79 with 0.
  * k_base/v_base point at head h's slice of qkv (element offsets); row_stride = 3*D.
@@ -137,9 +150,9 @@ static inline __attribute__((always_inline)) vis72_qk_acc vis72_attn_qk(
 }
 
 /* P V^T accumulation: 5 head tiles of 16. `pb` is already replicated (it is
- * shared by all 5 tiles) and o[] is canonical across the whole key loop. */
+ * shared by all 5 tiles) and o[] is native across the whole key loop. */
 static inline __attribute__((always_inline)) void vis72_attn_pv(
-    vis72_afrag pb, vis_r14_f8 o[5], u32 kb16) {
+    vis72_afrag pb, vis72_o_acc o[5], u32 kb16) {
   const u32 l = vis_r14_lane_pin();
   const u32 rl = l & 15u, hl = l >> 4u;
   const u32 c8 = (kb16 << 1u) + hl;
@@ -152,9 +165,11 @@ static inline __attribute__((always_inline)) void vis72_attn_pv(
   __builtin_amdgcn_sched_barrier(0);
 }
 
-/* Process 16 keys (1 WMMA score tile) with online flash softmax, updating o/m/ls. */
+/* Process 16 keys (1 WMMA score tile) with online flash softmax, updating o/m/ls.
+ * In the native layout a lane holds one query row (its column) across all 8
+ * accumulator elements, so the per-row m/ls/rescale need no permutation. */
 static inline __attribute__((always_inline)) void vis72_attn_step16(
-    const vis_r14_h8 qa[5], vis_r14_f8 o[5], float *m_io, float *ls_io,
+    const vis_r14_h8 qa[5], vis72_o_acc o[5], float *m_io, float *ls_io,
     u32 kb16, u32 rem, int check_mask) {
   vis_r14_f8 s = vis72_qk_out(vis72_attn_qk(qa, kb16));
 
@@ -239,7 +254,7 @@ KERNEL ie_vis_attn_wmma_hd72(const G f16 *qkv, G f16 *out, u32 N, u32 nh, float 
     }
   }
 
-  vis_r14_f8 o[5];
+  vis72_o_acc o[5];
   o[0] = VIS72_O_ZERO;
   o[1] = VIS72_O_ZERO;
   o[2] = VIS72_O_ZERO;
@@ -275,19 +290,29 @@ KERNEL ie_vis_attn_wmma_hd72(const G f16 *qkv, G f16 *out, u32 N, u32 nh, float 
   const u32 l_out = vis_r14_lane_pin();
   const u32 rl_o = l_out & 15u, hl_o = l_out >> 4u;
   const u32 q_out = q_sub0 + rl_o;
+  /* Canonicalise with the whole wave active: the store guards below are
+   * divergent and vis72_o_out is a lane shuffle. gfx1201 keeps reading o[]
+   * directly (vis72_o_out is the identity there). */
+#if defined(__gfx1100__)
+  vis_r14_f8 oc[5];
+#pragma unroll
+  for (u32 t = 0u; t < 5u; t++) oc[t] = vis72_o_out(o[t]);
+#else
+  vis_r14_f8 *const oc = o;
+#endif
   if (q_out < N) {
     const float inv = 1.0f / (ls + vis_r14_xrow_f(ls));
     G f16 *op = out + (unsigned long)q_out * (unsigned long)D + (unsigned long)(h * hd) + (hl_o << 3u);
     /* Full tiles 0..3 (dims 0..63); tile 4 (dims 64..71) only when hl_o == 0. */
 #pragma unroll
     for (u32 nt = 0u; nt < 4u; nt++) {
-      const vis_r14_f8 ov = o[nt] * inv;
+      const vis_r14_f8 ov = oc[nt] * inv;
       *(G vis_r14_h8 *)(op + (nt << 4u)) = (vis_r14_h8){
           (f16)ov[0], (f16)ov[1], (f16)ov[2], (f16)ov[3],
           (f16)ov[4], (f16)ov[5], (f16)ov[6], (f16)ov[7]};
     }
     if (hl_o == 0u) {
-      const vis_r14_f8 ov = o[4] * inv;
+      const vis_r14_f8 ov = oc[4] * inv;
       *(G vis_r14_h8 *)(op + (4u << 4u)) = (vis_r14_h8){
           (f16)ov[0], (f16)ov[1], (f16)ov[2], (f16)ov[3],
           (f16)ov[4], (f16)ov[5], (f16)ov[6], (f16)ov[7]};

@@ -131,7 +131,7 @@ def tiny_checks():
 
 
 def wmma_checks(module=None):
-    for mode in ([], ["--bridge"], ["--bf16"], ["--bf16-pair"]):
+    for mode in ([], ["--bridge"], ["--bf16"], ["--bf16-pair"], ["--chain"]):
         tag = "wmma-" + (mode[0][2:] if mode else "native")
         print(run([BUILD / "wmma_gfx1100_check", module or BUILD / "wmma_gfx1100.hsaco", *mode], tag), end="", flush=True)
 
