@@ -395,4 +395,14 @@ KERNEL ie_vis_attn(const G float *qkv, G float *out, u32 N, u32 n_head, u32 hd, 
   }
 }
 
+/* 6. f32 -> f16 elementwise cast. Feeds the qwen3vl WMMA GEMM feed-in around
+ * the scalar (f32) attention: the attention output d_att (f32) is recast to
+ * f16 so the attn_out WMMA GEMM can consume it, reusing the same scratch
+ * buffer d_h that held the now-dead LN1 output.
+ * Grid: ((n + 255) / 256, 1, 1), Block: (256, 1, 1). */
+KERNEL ie_vis_cast_f16(const G float *x, G f16 *y, u32 n) {
+  const u32 i = wgid_x() * NT + tid();
+  if (i < n) y[i] = (f16)x[i];
+}
+
 #include "ie_vision_wmma_r14.inc"

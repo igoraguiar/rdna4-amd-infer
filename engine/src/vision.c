@@ -83,8 +83,8 @@ struct vision_ctx {
   /* GPU kernels (NULL when CPU-only) */
   void *mod;
   void *k_ln, *k_gq8, *k_gf16, *k_gf32, *k_rope, *k_attn;
-  /* R14 gfx1201 WMMA vision kernels */
-  void *k_wmma_f16, *k_wmma_q8, *k_attn_hd64, *k_ln_f16, *k_patch_prep, *k_merge2x2;
+  /* R14 gfx1201 WMMA vision kernels (k_cast_f16 feeds the qwen3vl WMMA path) */
+  void *k_wmma_f16, *k_wmma_q8, *k_attn_hd64, *k_ln_f16, *k_patch_prep, *k_merge2x2, *k_cast_f16;
   int has_wmma;
   /* Async double-buffered H2D staging (host-pinned RAM only, 0.0 MiB persistent VRAM) */
   void *vis_cs;
@@ -459,6 +459,7 @@ vision_ctx *vision_open(const char *mmproj_path, const char *hsaco_hint, uint32_
       vc->k_ln_f16 = gpu_vis_get_fn(vc->mod, "ie_vis_layernorm_f16");
       vc->k_patch_prep = gpu_vis_get_fn(vc->mod, "ie_vis_patch_prep_f16");
       vc->k_merge2x2 = gpu_vis_get_fn(vc->mod, "ie_vis_merge_2x2_f16");
+      vc->k_cast_f16 = gpu_vis_get_fn(vc->mod, "ie_vis_cast_f16");
       vc->has_wmma = (vc->k_wmma_f16 && vc->k_wmma_q8 && vc->k_attn_hd64 &&
                       vc->k_ln_f16 && vc->k_patch_prep && vc->k_merge2x2);
       if (is_ink) {
@@ -1438,6 +1439,128 @@ static void vit_run_gpu(const vision_ctx *vc, const float *patches_host, const f
   gpu_vis_free(d_x);
 }
 
+/* ---- Qwen3.5/3.8 WMMA GPU forward pass.
+ * Same math as vit_run_gpu, but the six dense GEMMs (qkv/out/up/dn/mm.0/mm.2) run
+ * on the R14 WMMA engine (ie_vis_gemm_wmma_f16/q8) with from-scratch F16 activations,
+ * while 2D Axial RoPE and FlashAttention stay on the scalar f32 kernels (hd=72 exceeds
+ * the hd=64 WMMA attention kernel). Only the GEMM A feed-ins are rounded to f16; the
+ * d_x residual stream and the final projection stay f32, so the f32->f16 roundings do
+ * not accumulate across layers. ---- */
+static void qwen_wmma_gemm(const vision_ctx *vc, const gguf_tensor *w, const gguf_tensor *bias,
+                           void *d_w, void *d_b, const void *d_A, const void *d_res, void *d_C,
+                           uint32_t N, uint32_t M, uint32_t K, uint32_t act, uint32_t out_f16) {
+  gpu_vis_h2d(d_w, w->data, (size_t)w->nbytes);
+  void *bp = NULL;
+  if (bias) {
+    gpu_vis_h2d(d_b, bias->data, (size_t)M * 4u);
+    bp = d_b;
+  }
+  void *A = (void *)d_A, *W = d_w, *R = (void *)d_res, *C = d_C, *LS = NULL;
+  void *args[] = {&A, &W, &bp, &LS, &R, &C, &N, &M, &K, &act, &out_f16};
+  const unsigned gx = (M + 127u) / 128u, gy = (N + 63u) / 64u;
+  if (w->type == 1u) { /* F16 */
+    gpu_vis_launch(vc->k_wmma_f16, gx, gy, 1, 256, 1, 1, args);
+  } else if (w->type == 8u) { /* Q8_0 */
+    gpu_vis_launch(vc->k_wmma_q8, gx, gy, 1, 256, 1, 1, args);
+  } else {
+    ie_die("vision GPU WMMA: unsupported weight type %u (%s)", w->type, w->name);
+  }
+}
+
+static void qwen_ln_f16(const vision_ctx *vc, const gguf_tensor *w, const gguf_tensor *b,
+                        void *d_b, const void *d_x, void *d_y, uint32_t N, uint32_t D) {
+  char *bw = (char *)d_b;
+  char *bb = bw + (size_t)D * 4u;
+  gpu_vis_h2d(bw, w->data, (size_t)D * 4u);
+  gpu_vis_h2d(bb, b->data, (size_t)D * 4u);
+  void *X = (void *)d_x, *W = bw, *B = bb, *Y16 = d_y, *Y32 = NULL;
+  uint32_t nn = N, dd = D, in16 = 0u;
+  float eps = vc->eps;
+  void *args[] = {&X, &W, &B, &Y16, &Y32, &nn, &dd, &eps, &in16};
+  gpu_vis_launch(vc->k_ln_f16, N, 1, 1, 256, 1, 1, args);
+}
+
+static void qwen_cast_f16(const vision_ctx *vc, const void *d_x, void *d_y, uint32_t n) {
+  void *X = (void *)d_x, *Y = d_y;
+  void *args[] = {&X, &Y, &n};
+  gpu_vis_launch(vc->k_cast_f16, (n + 255u) / 256u, 1, 1, 256, 1, 1, args);
+}
+
+static void vit_run_qwen35_wmma_gpu(const vision_ctx *vc, const float *patches_host, const float *pos_host,
+                                    const float *rcos_host, const float *rsin_host, uint32_t N, float *out_host) {
+  const uint32_t D = vc->dim, F = vc->ffn, nh = vc->n_head, hd = vc->hd;
+  const uint32_t patch_in = 3u * vc->patch_size * vc->patch_size;
+  const uint32_t m2 = vc->merge_size * vc->merge_size;
+  const uint32_t n_tok = N / m2;
+  const uint32_t mdim = D * m2; /* 4608 */
+  const size_t qf_bytes = (size_t)N * 3u * D * 4u; /* f32 qkv for scalar attention (dominant) */
+
+  void *d_x = gpu_vis_alloc((size_t)N * D * 4u);
+  void *d_h = gpu_vis_alloc((size_t)N * D * 2u); /* f16 LN output / cast scratch */
+  void *d_qf = gpu_vis_alloc(qf_bytes);
+  void *d_att = gpu_vis_alloc((size_t)N * D * 4u); /* f32 attention out; pos_emb res during patch embed */
+  void *d_rcos = gpu_vis_alloc((size_t)N * (hd / 2u) * 4u);
+  void *d_rsin = gpu_vis_alloc((size_t)N * (hd / 2u) * 4u);
+  const size_t pw_bytes = (size_t)D * patch_in * 4u;
+  void *d_w = gpu_vis_alloc(vc->max_wbytes > pw_bytes ? vc->max_wbytes : pw_bytes);
+  const size_t bmax = (size_t)(vc->proj_dim > 2u * D ? vc->proj_dim : 2u * D) * 4u;
+  void *d_b = gpu_vis_alloc(bmax > (size_t)mdim * 4u ? bmax : (size_t)mdim * 4u);
+  void *d_out = gpu_vis_alloc((size_t)n_tok * vc->proj_dim * 4u);
+
+  /* Patch embedding on GPU (scalar F32 GEMM, weight is F32): d_x[N, D] = patches @ w_patch^T + b_patch + pos_emb */
+  gpu_vis_h2d(d_qf, patches_host, (size_t)N * patch_in * 4u);
+  gpu_vis_h2d(d_att, pos_host, (size_t)N * D * 4u);
+  gpu_vis_h2d(d_w, vc->w_patch, pw_bytes);
+  gpu_vis_h2d(d_b, vc->b_patch, (size_t)D * 4u);
+  {
+    uint32_t nn = N, mm = D, kk = patch_in;
+    void *args[] = {&d_qf, &d_w, &d_b, &d_att, &d_x, &nn, &mm, &kk};
+    gpu_vis_launch(vc->k_gf32, (D + 63u) / 64u, (N + 63u) / 64u, 1, 256, 1, 1, args);
+  }
+  gpu_vis_h2d(d_rcos, rcos_host, (size_t)N * (hd / 2u) * 4u);
+  gpu_vis_h2d(d_rsin, rsin_host, (size_t)N * (hd / 2u) * 4u);
+
+  const float scale = 1.0f / sqrtf((float)hd);
+  for (uint32_t i = 0; i < vc->n_blk; i++) {
+    const vis_blk *b = &vc->blk[i];
+    qwen_ln_f16(vc, b->ln1_w, b->ln1_b, d_b, d_x, d_h, N, D);                 /* d_x f32 -> d_h f16 */
+    qwen_wmma_gemm(vc, b->qkv_w, b->qkv_b, d_w, d_b, d_h, NULL, d_qf, N, 3u * D, D, 0, 0); /* d_qf f32 */
+    {
+      uint32_t nn = N, nhl = nh, hdl = hd;
+      void *args[] = {&d_qf, &d_rcos, &d_rsin, &nn, &nhl, &hdl};
+      gpu_vis_launch(vc->k_rope, N, 1, 1, 256, 1, 1, args);
+    }
+    {
+      uint32_t nn = N, nhl = nh, hdl = hd;
+      float sc = scale;
+      void *args[] = {&d_qf, &d_att, &nn, &nhl, &hdl, &sc};
+      gpu_vis_launch(vc->k_attn, (N + 7u) / 8u, nh, 1, 256, 1, 1, args);
+    }
+    qwen_cast_f16(vc, d_att, d_h, N * D);                                     /* d_att f32 -> d_h f16 (reuse) */
+    qwen_wmma_gemm(vc, b->out_w, b->out_b, d_w, d_b, d_h, d_x, d_x, N, D, D, 0, 0); /* d_x f32 res */
+    qwen_ln_f16(vc, b->ln2_w, b->ln2_b, d_b, d_x, d_h, N, D);                 /* d_x f32 -> d_h f16 */
+    qwen_wmma_gemm(vc, b->up_w, b->up_b, d_w, d_b, d_h, NULL, d_qf, N, F, D, 1, 1);  /* d_qf f16 GELU */
+    qwen_wmma_gemm(vc, b->dn_w, b->dn_b, d_w, d_b, d_qf, d_x, d_x, N, D, F, 0, 0);   /* d_x f32 res */
+  }
+  /* Post-LN + 2x2 merger: d_h [N, D] viewed as [n_tok, 4*D] -> mm0 + GELU -> mm2 */
+  qwen_ln_f16(vc, vc->post_ln_w, vc->post_ln_b, d_b, d_x, d_h, N, D);
+  qwen_wmma_gemm(vc, vc->mm0_w, vc->mm0_b, d_w, d_b, d_h, NULL, d_qf, n_tok, mdim, mdim, 1, 1); /* d_qf f16 */
+  qwen_wmma_gemm(vc, vc->mm2_w, vc->mm2_b, d_w, d_b, d_qf, NULL, d_out, n_tok, vc->proj_dim, mdim, 0, 0);
+
+  gpu_vis_sync();
+  gpu_vis_d2h(out_host, d_out, (size_t)n_tok * vc->proj_dim * 4u);
+
+  gpu_vis_free(d_out);
+  gpu_vis_free(d_b);
+  gpu_vis_free(d_w);
+  gpu_vis_free(d_rsin);
+  gpu_vis_free(d_rcos);
+  gpu_vis_free(d_att);
+  gpu_vis_free(d_qf);
+  gpu_vis_free(d_h);
+  gpu_vis_free(d_x);
+}
+
 /* ---- CPU fallback (for --backend cpu, no-GPU environments, and exact parity reference) ---- */
 static void cpu_ln(const float *x, const float *w, const float *b, float *y, uint32_t N, uint32_t D, float eps) {
   for (uint32_t n = 0; n < N; n++) {
@@ -1828,6 +1951,10 @@ int vision_encode_f32(vision_ctx *vc, const float *rgb_chw, uint32_t w, uint32_t
   const uint32_t n_tok = nx * ny;
   const uint32_t patch_in = 3u * vc->patch_size * vc->patch_size;
   const int force_cpu = getenv("IE_VISION_CPU") && getenv("IE_VISION_CPU")[0] == '1';
+  /* qwen3vl WMMA GEMMs are opt-in: attention is still scalar (hd=72) and dominates
+   * encode time, so the F16-activation WMMA path trades precision for no net speedup
+   * until a WMMA attention kernel lands. Inkling-2 always uses WMMA. */
+  const int use_qwen_wmma = getenv("IE_VISION_WMMA") && getenv("IE_VISION_WMMA")[0] == '1';
 
   float *embd = malloc((size_t)n_tok * vc->proj_dim * 4u);
   if (!embd) ie_die("vision: out of memory");
@@ -1859,7 +1986,9 @@ int vision_encode_f32(vision_ctx *vc, const float *rgb_chw, uint32_t w, uint32_t
     if (!patches || !pos_emb || !rcos || !rsin) ie_die("vision: out of memory");
 
     prep_inputs(vc, rgb_chw, w, h, patches, pos_emb, rcos, rsin);
-    if (vc->mod && !force_cpu) {
+    if (vc->mod && use_qwen_wmma && vc->has_wmma && vc->k_cast_f16 && !force_cpu) {
+      vit_run_qwen35_wmma_gpu(vc, patches, pos_emb, rcos, rsin, N, embd);
+    } else if (vc->mod && !force_cpu) {
       vit_run_gpu(vc, patches, pos_emb, rcos, rsin, N, embd);
     } else {
       float *x0 = malloc((size_t)N * vc->dim * 4u);
