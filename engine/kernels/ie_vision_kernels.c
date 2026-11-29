@@ -5,6 +5,13 @@
 #include <stdint.h>
 #include "../core/ie_kernel_abi.h"
 
+#if defined(__gfx1100__)
+/* RDNA3 bridge for the gfx12 WMMA fragment contract: maps the `_w32_gfx12`
+ * builtins that ie_vision_wmma_r14.inc uses onto native RDNA3 WMMA (gfx1100
+ * has no wmma-128b-insts). Validated by tools/wmma_gfx1100_check.c --bridge. */
+#include "ie_wmma_gfx11.inc"
+#endif
+
 #define G __attribute__((address_space(1)))
 #define LDS __attribute__((address_space(3), loader_uninitialized))
 #define KERNEL __attribute__((amdgpu_kernel, visibility("protected"))) void
@@ -22,7 +29,11 @@ static inline u32 wgid_y(void) { return __builtin_amdgcn_workgroup_id_y(); }
 static inline u32 lane(void) { return tid() & 31u; }
 
 static inline void lbarrier(void) {
+#if defined(__gfx1100__)
+  __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory"); /* RDNA3: no s_wait_dscnt */
+#else
   __asm__ volatile("s_wait_dscnt 0x0" ::: "memory");
+#endif
   __builtin_amdgcn_s_barrier();
   __asm__ volatile("" ::: "memory");
 }

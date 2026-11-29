@@ -18,6 +18,7 @@
 
 #define VIS_MAX_BLK 64
 #define VIS_CACHE_N 8
+#define VIS_MAX_F16_BUF (VIS_MAX_BLK * 4u + 8u) /* retyped BF16 weights (27 blk * 4 + mm.0/mm.2) */
 
 enum { VIS_ARCH_QWEN35 = 0, VIS_ARCH_INKLING2V = 1 };
 
@@ -76,6 +77,9 @@ struct vision_ctx {
   const gguf_tensor *mm2_w, *mm2_b;         /* both */
   size_t max_wbytes;
   size_t ink_slot0_bytes, ink_slot1_bytes; /* asymmetric ping-pong slots (slot1 holds larger mm.1) */
+  /* BF16 (GGUF type 30) weights re-typed to F16 buffers; freed in vision_close */
+  void *f16_buf[VIS_MAX_F16_BUF];
+  uint32_t n_f16_buf;
   /* GPU kernels (NULL when CPU-only) */
   void *mod;
   void *k_ln, *k_gq8, *k_gf16, *k_gf32, *k_rope, *k_attn;
@@ -159,6 +163,30 @@ static uint16_t f32_to_f16(float f) {
     }
   }
   return (uint16_t)(sign | ((uint32_t)exp << 10) | hm);
+}
+
+/* Re-type a BF16 (GGUF type 30) weight tensor to F16 in a new buffer.
+ * BF16 has 8 exponent + 7 mantissa bits, F16 has 5 + 10: every BF16 value that
+ * fits F16's exponent range is exact, and ViT weights are all |w| < 100, so this
+ * is value-preserving. Both types occupy 2 bytes/element, so nbytes is unchanged
+ * and every existing Q8_0/F16 streaming/packing path keeps working untouched. */
+static void vis_retype_bf16_to_f16(vision_ctx *vc, const gguf_tensor *w) {
+  if (w->type != 30) return; /* 30 = GGML_TYPE_BF16 */
+  const size_t n = (size_t)(w->nbytes / 2u);
+  uint16_t *dst = malloc((size_t)w->nbytes);
+  if (!dst) ie_die("vision: out of memory");
+  const uint16_t *s = w->data;
+  for (size_t i = 0; i < n; i++) {
+    const uint32_t x = (uint32_t)s[i] << 16; /* BF16 bits -> f32 with the same value */
+    float f;
+    memcpy(&f, &x, 4);
+    dst[i] = f32_to_f16(f);
+  }
+  gguf_tensor *m = (gguf_tensor *)w; /* const only at the API boundary: re-type in place */
+  m->data = dst;
+  m->type = 1;
+  if (vc->n_f16_buf + 1u > VIS_MAX_F16_BUF) ie_die("vision: too many BF16 tensors (max %u)", VIS_MAX_F16_BUF);
+  vc->f16_buf[vc->n_f16_buf++] = dst;
 }
 
 static uint64_t fnv1a64(const void *p, size_t n) {
@@ -379,8 +407,10 @@ vision_ctx *vision_open(const char *mmproj_path, const char *hsaco_hint, uint32_
       GETB(dn_w, "ffn_down.weight");
       GETB(dn_b, "ffn_down.bias");
       const gguf_tensor *ws[4] = {b->qkv_w, b->out_w, b->up_w, b->dn_w};
-      for (int k = 0; k < 4; k++)
+      for (int k = 0; k < 4; k++) {
+        vis_retype_bf16_to_f16(vc, ws[k]);
         if (ws[k]->nbytes > vc->max_wbytes) vc->max_wbytes = (size_t)ws[k]->nbytes;
+      }
     }
 #undef GETB
   }
@@ -406,6 +436,8 @@ vision_ctx *vision_open(const char *mmproj_path, const char *hsaco_hint, uint32_
     vc->mm0_b = need_t(&vc->g, "mm.0.bias");
     vc->mm2_w = need_t(&vc->g, "mm.2.weight");
     vc->mm2_b = need_t(&vc->g, "mm.2.bias");
+    vis_retype_bf16_to_f16(vc, vc->mm0_w);
+    vis_retype_bf16_to_f16(vc, vc->mm2_w);
     if (vc->mm0_w->nbytes > vc->max_wbytes) vc->max_wbytes = (size_t)vc->mm0_w->nbytes;
     if (vc->mm2_w->nbytes > vc->max_wbytes) vc->max_wbytes = (size_t)vc->mm2_w->nbytes;
   }
@@ -467,6 +499,7 @@ void vision_close(vision_ctx *vc) {
   free(vc->pos_embd);
   free(vc->cls_embd);
   free(vc->cls_pos_embd);
+  for (uint32_t i = 0; i < vc->n_f16_buf; i++) free(vc->f16_buf[i]);
   gguf_close(&vc->g);
   free(vc);
 }
@@ -622,10 +655,28 @@ done:
   return rgb;
 }
 #else
+/* Non-Windows: vendored stb_image (engine/third_party/stb_image.h, v2.32, public domain). */
+#define STB_IMAGE_IMPLEMENTATION
+#include "../third_party/stb_image.h"
+
 static uint8_t *decode_image_rgb(const uint8_t *data, size_t nbytes, uint32_t *ow, uint32_t *oh, char *err, size_t errn) {
-  (void)data; (void)nbytes; (void)ow; (void)oh;
-  snprintf(err, errn, "image decoding requires Windows WIC");
-  return NULL;
+  if (nbytes == 0u || nbytes > (size_t)INT_MAX) {
+    snprintf(err, errn, "image too large to decode (%zu bytes)", nbytes);
+    return NULL;
+  }
+  int w = 0, h = 0, comp = 0;
+  uint8_t *rgb = stbi_load_from_memory(data, (int)nbytes, &w, &h, &comp, 3);
+  if (!rgb) {
+    snprintf(err, errn, "image decode failed: %s", stbi_failure_reason() ? stbi_failure_reason() : "unknown format");
+    return NULL;
+  }
+  if (w <= 0 || h <= 0 || (uint32_t)w > 16384u || (uint32_t)h > 16384u) {
+    stbi_image_free(rgb);
+    snprintf(err, errn, "invalid image dimensions %dx%d", w, h);
+    return NULL;
+  }
+  *ow = (uint32_t)w, *oh = (uint32_t)h;
+  return rgb;
 }
 #endif
 

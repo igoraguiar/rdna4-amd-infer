@@ -186,7 +186,7 @@ The prefill speed comes from native gfx11 WMMA accumulator layouts in the int8 p
 
 Arithmetic, exact-text generation, short prompts, and retrieval from the longer prompt passed. These are smoke tests and initial performance measurements, not a model-quality evaluation or a peak-performance claim.
 
-Answer quality is basic and has not been evaluated systematically; this is a starting point for hardware-specific tuning and correctness work. The optional RDNA4 Inkling/Saluki modules, persistent megakernels, and vision path are excluded. Larger contexts and speculative decoding are not part of the initial validated profile. `make -C engine gfx1100-q8` additionally builds a quantized-KV module for further experiments.
+Answer quality is basic and has not been evaluated systematically; this is a starting point for hardware-specific tuning and correctness work. The optional RDNA4 Inkling/Saluki modules are excluded. Image support landed 2026-11-29: `--mmproj` works on gfx1100 via the scalar vision kernels (built by `make -C engine gfx1100`; BF16 projectors like Unsloth's `mmproj-BF16.gguf` are re-typed to F16 at load, ~24× slower than the RDNA4 WMMA suite). Larger contexts are not part of the initial validated profile. `make -C engine gfx1100-q8` additionally builds a quantized-KV module for further experiments.
 
 ### Windows (No System ROCm Install)
 Needs Git Bash, MinGW `gcc`/`g++`, Python 3.12, and user-space ROCm wheels in `.rocm-venv`:

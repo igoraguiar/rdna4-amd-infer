@@ -112,7 +112,7 @@ $(B)/ie_saluki_kernels.ll: kernels/ie_saluki_kernels.c $(wildcard kernels/*.inc)
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
 
-$(B)/ie_vision_kernels.ll: kernels/ie_vision_kernels.c $(wildcard kernels/ie_vision_*.inc) $(KERNEL_HDR) | $(B)
+$(B)/ie_vision_kernels.ll: kernels/ie_vision_kernels.c kernels/ie_wmma_gfx11.inc $(wildcard kernels/ie_vision_*.inc) $(KERNEL_HDR) | $(B)
 	$(GPU_CC) $(GPU_CFLAGS) -I$(B) -S -emit-llvm -o $@.tmp $<
 	sed -E '/^attributes #[0-9]+ = \{.*"target-cpu"/ s/"target-cpu"/"amdgpu-flat-work-group-size"="256,256" "target-cpu"/' $@.tmp > $@
 	rm -f $@.tmp
@@ -253,7 +253,7 @@ gfx1100-check-build: $(B)/wmma_gfx1100_check $(B)/wmma_gfx1100.hsaco $(B)/kernel
 # Keep RDNA3 code objects apart from the RDNA4 modules. Only the shared
 # engine is built: the optional Inkling/Saluki gfx12 modules are excluded.
 gfx1100:
-	$(MAKE) B=build-gfx1100 GPU_ARCH=gfx1100 GPU_CC=$(ROCM_PATH)/bin/amdclang GPU_LD=$(ROCM_PATH)/lib/llvm/bin/ld.lld build-gfx1100/ie-run build-gfx1100/ie-serve build-gfx1100/ie_kernels.hsaco build-gfx1100/ie_mk.hsaco build-gfx1100/ie_mk_mtp.hsaco
+	$(MAKE) B=build-gfx1100 GPU_ARCH=gfx1100 GPU_CC=$(ROCM_PATH)/bin/amdclang GPU_LD=$(ROCM_PATH)/lib/llvm/bin/ld.lld build-gfx1100/ie-run build-gfx1100/ie-serve build-gfx1100/ie_kernels.hsaco build-gfx1100/ie_mk.hsaco build-gfx1100/ie_mk_mtp.hsaco build-gfx1100/ie_vision_kernels.hsaco
 
 gfx1100-q8: gfx1100
 	$(MAKE) B=build-gfx1100 GPU_ARCH=gfx1100 GPU_CC=$(ROCM_PATH)/bin/amdclang GPU_LD=$(ROCM_PATH)/lib/llvm/bin/ld.lld build-gfx1100/ie_kernels_q8.hsaco

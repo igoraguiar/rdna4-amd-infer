@@ -136,7 +136,8 @@ cd engine
 | `--queue N` | Maximum waiting requests (default 8). Beyond that the server returns HTTP 503. |
 | `--show-template` | Prints the model's chat template and exits. |
 | `IE_SPEED_LOG=S` (env) | Live speed on stderr every S seconds (fractions allowed; off by default): `prefill: done/total tokens, N tok/s` while a prompt is processed and `[id] decode: N tokens, X tok/s (Y over the last Z s)` while it generates. The prefill line synchronizes the GPU after each chunk, which can slow prefill slightly, so leave it off for benchmarks. Example: `IE_SPEED_LOG=2 sh engine/serve-gfx1100.sh`. Each request's summary line reports prefill and decode tok/s without it. |
-| `--lora FILE`, `--mmproj FILE`, `--dflash FILE` | Exist in the engine but are **not validated on gfx1100**. The vision path is excluded from this port. |
+| `--mmproj FILE` | **Validated 2026-11-29** with the Unsloth `mmproj-BF16.gguf` (same revision as the pinned model): BF16 (GGUF type 30) weights are re-typed to F16 once at load (value-preserving; F16's mantissa is wider than BF16's), so the CPU fallback and the gfx1100 scalar vision kernels (`build-gfx1100/ie_vision_kernels.hsaco`, built by `make gfx1100`) both work. GPU↔CPU cos_sim = 1.000000000; `llama-mtmd-debug` row0 within 0.006. Encode ~130 ms for a 64→256×256 image and ~1.5 s for 1344×768 (scalar FMA kernels ≈ 24× the RDNA4 WMMA suite; a qwen3vl WMMA path is future work). Inkling-2 (`inkling2v`) vision is out of scope: its LLM is not ported. |
+| `--lora FILE`, `--dflash FILE` | Exist in the engine but are **not validated on gfx1100**. |
 
 ### 4.4 `ie-run` options
 

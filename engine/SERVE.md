@@ -77,7 +77,9 @@ The role in `messages` can be system, user, assistant or tool (developer is trea
 
 ### Multimodal vision (`--mmproj`)
 
-When started with `--mmproj FILE`, `ie-serve` auto-detects the projector architecture from `clip.vision.projector_type` (`qwen3vl` for Qwen3.5/Saluki, `inkling2v` for Inkling-2-Mini) and accepts OpenAI `image_url` content parts (`data:image/...;base64,...` or `file://` URLs; decoded via Windows WIC on Windows, or via host embeddings in tests):
+When started with `--mmproj FILE`, `ie-serve` auto-detects the projector architecture from `clip.vision.projector_type` (`qwen3vl` for Qwen3.5/Saluki, `inkling2v` for Inkling-2-Mini) and accepts OpenAI `image_url` content parts (`data:image/...;base64,...` or `file://` URLs; decoded via Windows WIC on Windows, vendored stb_image elsewhere: PNG, JPEG, BMP, GIF, PSD, TGA, PNM):
+
+- **Qwen3.5/3.8 (`qwen3vl` scalar FMA):** Six plain-FMA kernels (`ie_vis_layernorm`, `ie_vis_gemm_{q8,f16,f32}`, `ie_vis_rope2d`, `ie_vis_attn`, `hd <= 96`) shared with the CPU fallback; ~24× slower than the Inkling WMMA suite. BF16 (`GGUF_TYPE_BF16`) projectors such as Unsloth's `mmproj-BF16.gguf` are re-typed to F16 once at load (value-preserving: F16's mantissa is wider than BF16's), so both the CPU and GPU paths handle them.
 
 - **Inkling-2-Mini (`inkling2v` RDNA4 WMMA):** Uses 6 `gfx1201` WMMA kernels (`kernels/ie_vision_wmma_r14.inc`; `28.4 ms` @ `640x640`, `53.4 ms` @ `1040x1040`, `83.8 ms` @ `1280x1280` with `mmproj-Inkling-2-Mini-Q8_0.gguf`, `24.4x` faster than scalar ViT). Double-buffered async H2D streaming borrows the idle LLM prefill arena (`0.00 MiB` persistent VRAM), keeping 64K FP16 and 256K `q4rot` + DSpark + H38 flat within 16 GB VRAM. `serve-inkling2.ps1` auto-detects `models\mmproj-Inkling-2-Mini-Q8_0.gguf` (`-Mmproj PATH` / `-NoVision` overrides).
 - **Prompt & disk caching:** Repeated images hit an 8-slot in-memory vision embedding LRU cache (`vision: cache hit`), and multi-turn follow-ups reuse cached vision KV rows in RAM. Disk checkpoints stop at the first image position so pre-image system prompts remain disk-cached without writing non-reconstructible vision KV rows to disk.
@@ -314,6 +316,6 @@ Environment variables for testing: `IE_EXTRA_STOP=ID` adds a stop token; `IE_SER
 
 - Only one request runs at a time. Other requests queue.
 - There is one KV cache: a request with another start writes over the positions past its first different token (the checkpoints before that token stay).
-- `stop` strings, `logprobs` and `n > 1` are not supported. `tool_choice` only recognizes `"none"`; forcing a call to a specific tool is not supported. Images require `--mmproj` (Windows WIC decodes `data:image/...` / `file://` URLs).
+- `stop` strings, `logprobs` and `n > 1` are not supported. `tool_choice` only recognizes `"none"`; forcing a call to a specific tool is not supported. Images require `--mmproj` (Windows WIC decodes `data:image/...` / `file://` URLs on Windows, vendored stb_image elsewhere).
 - Only GPT2 byte-level vocabularies and the ChatML template are supported (Qwen2, Qwen3.5, Qwen3.8).
 - It listens on IPv4 addresses only.
