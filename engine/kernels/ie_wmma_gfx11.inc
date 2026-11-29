@@ -63,6 +63,12 @@ static inline __attribute__((always_inline)) ie11_i8 ie11_expand_16(ie11_i4 a) {
                    ie11_shuffle(a[2], l), ie11_shuffle(a[3], l),
                    ie11_shuffle(a[2], l + 16u), ie11_shuffle(a[3], l + 16u)};
 }
+/* Replicate a 8-half A/B fragment into the 16-half native operand. Exposed so a
+ * caller that reuses one operand across several MMA tiles (an attention P
+ * fragment, say) can replicate it once instead of once per call. */
+static inline __attribute__((always_inline)) ie11_h16 ie11_rep_16(ie11_h8 a) {
+  return __builtin_bit_cast(ie11_h16, ie11_expand_16(__builtin_bit_cast(ie11_i4, a)));
+}
 /* Integer flags must remain compile-time constants, so dispatch through a
  * macro rather than losing them as function parameters. */
 #define __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(sa, a, sb, b, c, clamp) \
@@ -72,6 +78,13 @@ static inline __attribute__((always_inline)) ie11_i8 ie11_expand_16(ie11_i4 a) {
 static inline __attribute__((always_inline)) ie11_f8 ie11_wmma_f16(ie11_h8 a, ie11_h8 b, ie11_f8 c) {
   const ie11_h16 ar = __builtin_bit_cast(ie11_h16, ie11_expand_16(__builtin_bit_cast(ie11_i4, a)));
   const ie11_h16 br = __builtin_bit_cast(ie11_h16, ie11_expand_16(__builtin_bit_cast(ie11_i4, b)));
+  const ie11_f8 cr = __builtin_bit_cast(ie11_f8, ie11_to_native(__builtin_bit_cast(ie11_i8, c)));
+  const ie11_f8 d = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ar, br, cr);
+  return __builtin_bit_cast(ie11_f8, ie11_from_native(__builtin_bit_cast(ie11_i8, d)));
+}
+/* Same contract with the A/B replication already done by the caller (see
+ * ie11_rep_16); only the C permutation is left to pay. */
+static inline __attribute__((always_inline)) ie11_f8 ie11_wmma_f16_pa(ie11_h16 ar, ie11_h16 br, ie11_f8 c) {
   const ie11_f8 cr = __builtin_bit_cast(ie11_f8, ie11_to_native(__builtin_bit_cast(ie11_i8, c)));
   const ie11_f8 d = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ar, br, cr);
   return __builtin_bit_cast(ie11_f8, ie11_from_native(__builtin_bit_cast(ie11_i8, d)));

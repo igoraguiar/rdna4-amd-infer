@@ -15,68 +15,139 @@
  * attention is fully bidirectional (all N keys) with a single 1/sqrt(hd) scale
  * folded into Q (x LOG2_E so softmax uses exp2).
  *
- * Geometry: BQ=128 (8 waves x 16 Q rows), BK=64, 20,480 B LDS (3 WGs/CU).
- * Grid: ((N + 127) / 128, nh, 1), Block: (256, 1, 1).
+ * Geometry: BQ=128 (8 waves x 16 Q rows), BK=64, 22,784 B LDS, 121 VGPR
+ * (2 WGs/CU). Grid: ((N + 127) / 128, nh, 1), Block: (256, 1, 1).
+ *
+ * LDS layout / bank conflicts. A lane reads one 16 B fragment per WMMA tile, so
+ * a 16-lane gather spans 64 bank slots over the 32 banks of a wavefront: 2-way
+ * is the floor. The row strides below reach that floor without an XOR swizzle,
+ * because what varies across the 16 lanes is the fragment's row index
+ * (rl = lane & 15) plus a 16 B chunk index, and both strides are odd in units
+ * of 16 B chunks:
+ *   k [64 keys][88 halves]: bank group = (11*rl + c) mod 8 = (3*rl + c) mod 8.
+ *     80 real halves + 8 pad keep the row 16 B aligned; a power-of-two stride
+ *     such as 80 leaves 4 groups only (4-way conflicts).
+ *   vt [80 dims][72 halves]: bank group = (9*rl + c8) mod 8 = (rl + c8) mod 8.
+ *     The 64-half stride of the R14 hd=64 kernel is the worst case here (every
+ *     lane lands on one bank); 72 fixes it.
  * ========================================================================== */
 
 #define VIS72_LDSP  __attribute__((address_space(3)))
 #define VIS72_LOG2E 1.44269504088896340736f
+#define VIS72_KSTR  88u  /* halves per K row: 80 real dims + 8 pad (11 x 16 B) */
+#define VIS72_VTSTR 72u  /* halves per V^T row: 64 keys + 8 pad (9 x 16 B) */
 
 typedef struct {
-  f16 k[64u * 80u];  /* 10,240 B: K[64 keys, 80 dims] */
-  f16 vt[80u * 64u]; /* 10,240 B: V^T[80 dims, 64 keys] */
+  f16 k[64u * VIS72_KSTR];   /* 11,264 B: K[64 keys, 88 dims] */
+  f16 vt[80u * VIS72_VTSTR]; /* 11,520 B: V^T[80 dims, 72 keys] */
 } vis72_attn_lds_t;
 
 static LDS vis72_attn_lds_t vis72_attn_lds __attribute__((aligned(16)));
-_Static_assert(sizeof(vis72_attn_lds_t) == 20480u, "vis72_attn_lds_t must be 20,480 B (3 WGs/CU)");
+_Static_assert(sizeof(vis72_attn_lds_t) == 22784u, "vis72_attn_lds_t must be 22,784 B (2 WGs/CU)");
+
+/* ---- WMMA fragment layouts -------------------------------------------------
+ * gfx1201: the gfx12 builtins take and return the lane-local fragments the LDS
+ * layout above already feeds, so every conversion below is the identity.
+ * gfx1100: ie_wmma_gfx11.inc's bridge wants *replicated* A/B operands (8 -> 16
+ * halves per lane) and a permuted C, and a `_gfx12` call pays all of that on
+ * entry and on exit.
+ *
+ * Two placements are used here:
+ *   - Q fragments and the softmax P fragment are replicated once per use and
+ *     then handed to every tile of the QK / PV chain (vis72_rep).
+ *   - The QK accumulator stays in the native gfx11 layout across the whole
+ *     5-tile reduction and is canonicalised once (vis72_qk_acc/vis72_qk_out),
+ *     which removes 4 x 16 shuffles per 16-key step.
+ * The PV accumulators are deliberately left canonical: they live across every
+ * key tile, so keeping them native would remove another 80 shuffles per step,
+ * but on gfx1100 that produces zeros in every odd head dim of the padded 5th
+ * tile. QK's accumulator is single-use per key tile, so it has no such
+ * exposure. See handoff/2026-11-29-14-27-02-gfx1100-qwen3vl-hd72-attn-lds-native-acc.md.
+ */
+#if defined(__gfx1100__)
+typedef ie11_h16 vis72_afrag;  /* replicated WMMA A/B operand */
+typedef ie11_f8 vis72_qk_acc;  /* native gfx11 accumulator layout */
+
+static inline __attribute__((always_inline)) vis72_afrag vis72_rep(vis_r14_h8 v) {
+  return ie11_rep_16(v);
+}
+static inline __attribute__((always_inline)) vis_r14_f8 vis72_qk_out(vis72_qk_acc a) {
+  return __builtin_bit_cast(vis_r14_f8, ie11_from_native(__builtin_bit_cast(ie11_i8, a)));
+}
+static inline __attribute__((always_inline)) vis72_qk_acc vis72_qk_mma(vis72_afrag a, vis72_afrag b, vis72_qk_acc c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+static inline __attribute__((always_inline)) vis_r14_f8 vis72_pv_mma(vis72_afrag a, vis72_afrag b, vis_r14_f8 c) {
+  const ie11_f8 d = ie11_wmma_f16_pa(a, b, __builtin_bit_cast(ie11_f8, c));
+  return __builtin_bit_cast(vis_r14_f8, d);
+}
+#else
+typedef vis_r14_h8 vis72_afrag;
+typedef vis_r14_f8 vis72_qk_acc;
+
+static inline __attribute__((always_inline)) vis72_afrag vis72_rep(vis_r14_h8 v) { return v; }
+static inline __attribute__((always_inline)) vis_r14_f8 vis72_qk_out(vis72_qk_acc a) { return a; }
+static inline __attribute__((always_inline)) vis72_qk_acc vis72_qk_mma(vis72_afrag a, vis72_afrag b, vis72_qk_acc c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+}
+static inline __attribute__((always_inline)) vis_r14_f8 vis72_pv_mma(vis72_afrag a, vis72_afrag b, vis_r14_f8 c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+}
+#endif
+#define VIS72_QK_ZERO ((vis72_qk_acc)(0.0f))
+#define VIS72_O_ZERO  ((vis_r14_f8)(0.0f))
 
 /* Load a BK=64 key tile and its transposed V^T into LDS, padding dims 72..79 with 0.
- * k_base/v_base point at head h's slice of qkv (element offsets); row_stride = 3*D. */
+ * k_base/v_base point at head h's slice of qkv (element offsets); row_stride = 3*D.
+ * Threads walk (key, dim) in row-major order so both global reads stay coalesced. */
 static inline __attribute__((always_inline)) void vis72_attn_load_kv(
     const G f16 *k_base, const G f16 *v_base, unsigned long row_stride, u32 k0, u32 N, int check_bounds) {
-  for (u32 idx = tid(); idx < 64u * 80u; idx += NT) {
-    const u32 r = idx / 80u;
-    const u32 c = idx - r * 80u;
+  for (u32 idx = tid(); idx < 64u * VIS72_KSTR; idx += NT) {
+    const u32 r = idx / VIS72_KSTR;
+    const u32 c = idx - r * VIS72_KSTR;
     const int ok = (!check_bounds) || (k0 + r < N);
     f16 kk = (f16)0.0f, vv = (f16)0.0f;
     if (ok && c < 72u) {
-      const G f16 *kp = k_base + (unsigned long)(k0 + r) * row_stride + c;
-      const G f16 *vp = v_base + (unsigned long)(k0 + r) * row_stride + c;
-      kk = *kp;
-      vv = *vp;
+      const unsigned long o = (unsigned long)(k0 + r) * row_stride + c;
+      kk = k_base[o];
+      vv = v_base[o];
     }
-    vis72_attn_lds.k[r * 80u + c] = kk;
-    vis72_attn_lds.vt[c * 64u + r] = vv;
+    vis72_attn_lds.k[r * VIS72_KSTR + c] = kk;
+    if (c < 80u) vis72_attn_lds.vt[c * VIS72_VTSTR + r] = vv; /* dims 72..79 stay 0 */
   }
 }
 
 /* 16 keys (1 WMMA tile) of QK^T: 5 K-tiles of 16 head dims each (= 80 padded). */
-static inline __attribute__((always_inline)) vis_r14_f8 vis72_attn_qk(
+static inline __attribute__((always_inline)) vis72_qk_acc vis72_attn_qk(
     const vis_r14_h8 qa[5], u32 kb16) {
   const u32 l = vis_r14_lane_pin();
   const u32 rl = l & 15u, hl = l >> 4u;
   const u32 r = (kb16 << 4u) + rl;
-  vis_r14_f8 sa = (vis_r14_f8)(0.0f);
+  vis72_qk_acc sa = VIS72_QK_ZERO;
 #pragma unroll
   for (u32 t = 0u; t < 5u; t++) {
-    const vis_r14_h8 kf = *(const VIS72_LDSP vis_r14_h8 *)(vis72_attn_lds.k + (u32)(r * 80u + (t << 4u) + (hl << 3u)));
-    sa = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kf, qa[t], sa);
+    const vis_r14_h8 kf = *(const VIS72_LDSP vis_r14_h8 *)(vis72_attn_lds.k + (u32)(r * VIS72_KSTR + (t << 4u) + (hl << 3u)));
+    /* Keep the Q replication inside the loop: hoisting it into 5 live 32 B
+     * registers costs ~33 VGPR and drops the kernel to 1 WG/CU for no gain. */
+    __builtin_amdgcn_sched_barrier(0);
+    sa = vis72_qk_mma(vis72_rep(kf), vis72_rep(qa[t]), sa);
   }
   __builtin_amdgcn_sched_barrier(0);
   return sa;
 }
 
-/* P V^T accumulation: 5 head tiles of 16, each V^T[head][key] fragment. */
+/* P V^T accumulation: 5 head tiles of 16. `pb` is already replicated (it is
+ * shared by all 5 tiles) and o[] is canonical across the whole key loop. */
 static inline __attribute__((always_inline)) void vis72_attn_pv(
-    vis_r14_h8 pb, vis_r14_f8 o[5], u32 kb16) {
+    vis72_afrag pb, vis_r14_f8 o[5], u32 kb16) {
   const u32 l = vis_r14_lane_pin();
   const u32 rl = l & 15u, hl = l >> 4u;
   const u32 c8 = (kb16 << 1u) + hl;
 #pragma unroll
   for (u32 t = 0u; t < 5u; t++) {
     const u32 head = (t << 4u) + rl;
-    const vis_r14_h8 vf = *(const VIS72_LDSP vis_r14_h8 *)(vis72_attn_lds.vt + (u32)(head * 64u + (c8 << 3u)));
-    o[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vf, pb, o[t]);
+    const vis_r14_h8 vf = *(const VIS72_LDSP vis_r14_h8 *)(vis72_attn_lds.vt + (u32)(head * VIS72_VTSTR + (c8 << 3u)));
+    o[t] = vis72_pv_mma(vis72_rep(vf), pb, o[t]);
   }
   __builtin_amdgcn_sched_barrier(0);
 }
@@ -85,7 +156,7 @@ static inline __attribute__((always_inline)) void vis72_attn_pv(
 static inline __attribute__((always_inline)) void vis72_attn_step16(
     const vis_r14_h8 qa[5], vis_r14_f8 o[5], float *m_io, float *ls_io,
     u32 kb16, u32 rem, int check_mask) {
-  vis_r14_f8 s = vis72_attn_qk(qa, kb16);
+  vis_r14_f8 s = vis72_qk_out(vis72_attn_qk(qa, kb16));
 
   if (check_mask) {
     const u32 hl = vis_r14_lane_pin() >> 4u;
@@ -122,7 +193,7 @@ static inline __attribute__((always_inline)) void vis72_attn_step16(
       ls += e;
       p[v] = (f16)e;
     }
-    vis72_attn_pv(p, o, kb16);
+    vis72_attn_pv(vis72_rep(p), o, kb16);
   }
   *m_io = m;
   *ls_io = ls;
@@ -169,11 +240,11 @@ KERNEL ie_vis_attn_wmma_hd72(const G f16 *qkv, G f16 *out, u32 N, u32 nh, float 
   }
 
   vis_r14_f8 o[5];
-  o[0] = (vis_r14_f8)(0.0f);
-  o[1] = (vis_r14_f8)(0.0f);
-  o[2] = (vis_r14_f8)(0.0f);
-  o[3] = (vis_r14_f8)(0.0f);
-  o[4] = (vis_r14_f8)(0.0f);
+  o[0] = VIS72_O_ZERO;
+  o[1] = VIS72_O_ZERO;
+  o[2] = VIS72_O_ZERO;
+  o[3] = VIS72_O_ZERO;
+  o[4] = VIS72_O_ZERO;
   float m = -__builtin_inff();
   float ls = 0.0f;
 
