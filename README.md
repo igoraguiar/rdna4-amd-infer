@@ -1,8 +1,8 @@
 # <img src="docs/icons/chip.svg" width="24" height="24" align="absmiddle" alt=""/> rdna4-amd-infer: RX 9070 XT LLM Engine
 
-**Fast local LLM inference engine for AMD Radeon RX 9070 XT (RDNA4 / `gfx1201`) built on top of Han Wang's [`hanw/amd.c`](https://github.com/hanw/amd.c), adding Windows 11 WDDM support (no system ROCm install) and 265 custom AMDGPU kernels (`171` Inkling-2-Mini with `0/0` VGPR spills, `81` Saluki-27B, `13` ViT vision including `6` RDNA4 WMMA).**
+**Fast local LLM inference engine for AMD Radeon RX 9070 XT (RDNA4 / `gfx1201`) built on top of Han Wang's [`hanw/amd.c`](https://github.com/hanw/amd.c), adding Windows 11 WDDM support (no system ROCm install) and 266 custom AMDGPU kernels (`171` Inkling-2-Mini with `0/0` VGPR spills, `81` Saluki-27B, `14` ViT vision including `6` RDNA4 WMMA).**
 
-Base C11 engine & verified core by [`hanw/amd.c`](https://github.com/hanw/amd.c) · Windows WDDM port + 265 custom `gfx1201` kernels + DSpark/shortlist/256K long-context/0-VRAM WMMA vision/dashboard added here · Linux ROCm ready · GGUF v3 · OpenAI-compatible `ie-serve` API.
+Base C11 engine & verified core by [`hanw/amd.c`](https://github.com/hanw/amd.c) · Windows WDDM port + 266 custom `gfx1201` kernels + DSpark/shortlist/256K long-context/0-VRAM WMMA vision/dashboard added here · Linux ROCm ready · GGUF v3 · OpenAI-compatible `ie-serve` API.
 
 > **Upstream Credit & License Note:** The base C11 runtime, formally verified core (`engine/core/ie_core.h`), base `gfx1201` kernels, and `ie-serve` architecture come from Han Wang's [`hanw/amd.c`](https://github.com/hanw/amd.c) (and `engine/src/iq3s_grid.h` carries ggml's MIT header). Because upstream `hanw/amd.c` does not currently include a `LICENSE` file, this repository intentionally does **not** apply a separate open-source license over Han's upstream code. All credit for the base engine belongs to Han Wang; if upstream adds a license (or requests changes/removal of upstream files), this repo will follow immediately.
 
@@ -186,7 +186,7 @@ The prefill speed comes from native gfx11 WMMA accumulator layouts in the int8 p
 
 Arithmetic, exact-text generation, short prompts, and retrieval from the longer prompt passed. These are smoke tests and initial performance measurements, not a model-quality evaluation or a peak-performance claim.
 
-Answer quality is basic and has not been evaluated systematically; this is a starting point for hardware-specific tuning and correctness work. The optional RDNA4 Inkling/Saluki modules are excluded. Image support landed 2026-11-29: `--mmproj` works on gfx1100 via the scalar vision kernels (built by `make -C engine gfx1100`; BF16 projectors like Unsloth's `mmproj-BF16.gguf` are re-typed to F16 at load, ~24× slower than the RDNA4 WMMA suite). Larger contexts are not part of the initial validated profile. `make -C engine gfx1100-q8` additionally builds a quantized-KV module for further experiments.
+Answer quality is basic and has not been evaluated systematically; this is a starting point for hardware-specific tuning and correctness work. The optional RDNA4 Inkling/Saluki modules are excluded. Image support landed 2026-11-29: `--mmproj` works on gfx1100 via the WMMA vision kernels (built by `make -C engine gfx1100`; qwen3.8 WMMA GEMMs + f16 hd=72 WMMA attention, ~2.8× faster than scalar ViT; BF16 projectors like Unsloth's `mmproj-BF16.gguf` are re-typed to F16 at load). Larger contexts are not part of the initial validated profile. `make -C engine gfx1100-q8` additionally builds a quantized-KV module for further experiments.
 
 ### Windows (No System ROCm Install)
 Needs Git Bash, MinGW `gcc`/`g++`, Python 3.12, and user-space ROCm wheels in `.rocm-venv`:
@@ -195,7 +195,7 @@ pip install rocm-sdk-core rocm-sdk-libraries rocm-sdk-device-gfx1201
 ```
 
 ```bash
-# 1. Build host engine + all 265 custom gfx1201 kernels (0 Inkling-2/vision spills)
+# 1. Build host engine + all 266 custom gfx1201 kernels (0 Inkling-2/vision spills)
 cd engine && sh build-win.sh
 
 # 2. Optional: shrink Inkling-2 output.weight Q8_0 -> Q4_K (-231 MB VRAM)
@@ -224,7 +224,7 @@ cd engine && make
 | Path | Contents |
 |---|---|
 | [`engine/src/`](engine/src) | Pure C11 engine (based on [`hanw/amd.c`](https://github.com/hanw/amd.c)): GGUF v3, HIP loader, arena planner, DSpark/MTP/DFlash, disk cache, HTTP server, ViT vision |
-| [`engine/kernels/`](engine/kernels) | Base `gfx1201` kernels (`hanw/amd.c`) + **171 Inkling-2** (`0/0` spills) + **81 Saluki-27B** + **13 ViT** (`6` RDNA4 WMMA + `7` Qwen3.5) custom kernels |
+| [`engine/kernels/`](engine/kernels) | Base `gfx1201` kernels (`hanw/amd.c`) + **171 Inkling-2** (`0/0` spills) + **81 Saluki-27B** + **14 ViT** (`6` RDNA4 WMMA + `8` Qwen3.5) custom kernels |
 | [`engine/core/`](engine/core) & [`engine/laws/`](engine/laws) | Formally verified indexing/quantization core (`ie_core.h`) + law checks from [`hanw/amd.c`](https://github.com/hanw/amd.c) |
 | [`engine/tools/`](engine/tools) & [`engine/tests/`](engine/tests) | Per-module build scripts, `objdump` checks, CPU unit, DRY, shortlist, vision & cache tests |
 | [`engine/serve-inkling2.ps1`](engine/serve-inkling2.ps1) | Production Inkling-2-Mini launcher (`chunk=1024`, Q4\_K DSpark, 0-VRAM shortlist, 0-VRAM WMMA ViT vision, auto 256K long-context preset) |
@@ -258,7 +258,7 @@ cd engine && make
 <summary><img src="docs/icons/help.svg" width="14" height="14" align="absmiddle" alt=""/> <b>FAQ: Upstream Credit, License, RX 9070 XT & 16GB VRAM</b></summary>
 
 - **What is upstream (`hanw/amd.c`) vs. what was added here?**
-  The base C11 engine (`amd-infer`), formally verified core (`core/ie_core.h`), Lean laws, base `gfx1201` runtime/kernels, and base `ie-serve` HTTP server are by Han Wang ([`hanw/amd.c`](https://github.com/hanw/amd.c)). This repo adds the Windows 11 WDDM port (`build-win.sh` via user-space `rocm-sdk` wheels), native raw `IQ1_S`/`IQ1_M`/`IQ2_*`/`IQ3_XXS`/`Q2_K` quant loaders, 265 custom `gfx1201` kernels (`171` Inkling-2-Mini with `0/0` spills + `81` Saluki-27B + `13` ViT including `6` RDNA4 WMMA), FLUTE SoA `IQ3_XXS` repack, native DSpark + 0-VRAM `60K+4K` Band-B shortlist, filled 128K-256K global `q4rot` KV + outer-layer SLRU MoE cache, 0-VRAM Inkling-2 WMMA vision, ephemeral host-RAM prefix-cache immunity, `O(1)` hash-chain DRY loop penalty, compact SWA disk checkpoints, and the 52-round telemetry dashboard.
+  The base C11 engine (`amd-infer`), formally verified core (`core/ie_core.h`), Lean laws, base `gfx1201` runtime/kernels, and base `ie-serve` HTTP server are by Han Wang ([`hanw/amd.c`](https://github.com/hanw/amd.c)). This repo adds the Windows 11 WDDM port (`build-win.sh` via user-space `rocm-sdk` wheels), native raw `IQ1_S`/`IQ1_M`/`IQ2_*`/`IQ3_XXS`/`Q2_K` quant loaders, 266 custom `gfx1201` kernels (`171` Inkling-2-Mini with `0/0` spills + `81` Saluki-27B + `14` ViT including `6` RDNA4 WMMA), FLUTE SoA `IQ3_XXS` repack, native DSpark + 0-VRAM `60K+4K` Band-B shortlist, filled 128K-256K global `q4rot` KV + outer-layer SLRU MoE cache, 0-VRAM Inkling-2 WMMA vision, ephemeral host-RAM prefix-cache immunity, `O(1)` hash-chain DRY loop penalty, compact SWA disk checkpoints, and the 52-round telemetry dashboard.
 - **Why is there no `LICENSE` file in this repo?**
   Upstream [`hanw/amd.c`](https://github.com/hanw/amd.c) does not currently declare a license, so default copyright applies to the upstream code and this repo intentionally does not place an MIT/Apache license over it. If `hanw/amd.c` adds a license, this repo will adopt matching terms (or strip down to our newly written kernel/script files if requested).
 - **Do I need a system ROCm install on Windows to run LLMs on an RX 9070 XT?**

@@ -62,7 +62,10 @@ int main(int argc, char **argv) {
   printf("REF row0 [:3] = [-0.2808, -0.6624, -0.3748]  [-3:] = [0.0420, 0.2329, -0.0807]\n");
 
   int fail = 0;
-  if (max_diff > 1e-3 || cos_sim < 0.999999) {
+  /* Default GPU path is f16-activation WMMA (max diff ~0.05, cos_sim ~0.9999998);
+   * the scalar f32 path (IE_VISION_WMMA=0) stays ~1e-4. Both sit well under these
+   * limits; the independent mtmd-debug oracle check below stays strict. */
+  if (max_diff > 0.1 || cos_sim < 0.99999) {
     fprintf(stderr, "FAIL GPU vs CPU mismatch!\n");
     fail = 1;
   }

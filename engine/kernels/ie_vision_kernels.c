@@ -325,6 +325,33 @@ KERNEL ie_vis_rope2d(G float *qkv, const G float *rcos, const G float *rsin, u32
   }
 }
 
+/* 4b. 2D Vision RoPE in-place on f16 Q and K slices (qwen3vl WMMA path).
+ * Identical math to ie_vis_rope2d, but qkv is f16 so the f16 WMMA attention
+ * consumes it directly (rcos/rsin stay f32).
+ * Grid: (N, 1, 1), Block: (256, 1, 1). */
+KERNEL ie_vis_rope2d_f16(G f16 *qkv, const G float *rcos, const G float *rsin, u32 N, u32 n_head, u32 hd) {
+  const u32 n = wgid_x();
+  if (n >= N) return;
+  const u32 half = hd >> 1;
+  const u32 D = n_head * hd;
+  const u32 total = n_head * half;
+  const G float *cs = rcos + (unsigned long)n * half;
+  const G float *sn = rsin + (unsigned long)n * half;
+  G f16 *qn = qkv + (unsigned long)n * 3u * D;
+  G f16 *kn = qn + D;
+  for (u32 idx = tid(); idx < total; idx += NT) {
+    const u32 h = idx / half, d = idx % half;
+    const float c = cs[d], s = sn[d];
+    const u32 o0 = h * hd + d, o1 = o0 + half;
+    const float q0 = (float)qn[o0], q1 = (float)qn[o1];
+    qn[o0] = (f16)(q0 * c - q1 * s);
+    qn[o1] = (f16)(q0 * s + q1 * c);
+    const float k0 = (float)kn[o0], k1 = (float)kn[o1];
+    kn[o0] = (f16)(k0 * c - k1 * s);
+    kn[o1] = (f16)(k0 * s + k1 * c);
+  }
+}
+
 /* 5. Bidirectional FlashAttention on qkv[N, 3 * D] -> out[N, D] (hd <= 96, 8 queries/WG).
  * Grid: ((N + 7) / 8, n_head, 1), Block: (256, 1, 1). */
 static LDS float att_K[32][96];
@@ -395,14 +422,5 @@ KERNEL ie_vis_attn(const G float *qkv, G float *out, u32 N, u32 n_head, u32 hd, 
   }
 }
 
-/* 6. f32 -> f16 elementwise cast. Feeds the qwen3vl WMMA GEMM feed-in around
- * the scalar (f32) attention: the attention output d_att (f32) is recast to
- * f16 so the attn_out WMMA GEMM can consume it, reusing the same scratch
- * buffer d_h that held the now-dead LN1 output.
- * Grid: ((n + 255) / 256, 1, 1), Block: (256, 1, 1). */
-KERNEL ie_vis_cast_f16(const G float *x, G f16 *y, u32 n) {
-  const u32 i = wgid_x() * NT + tid();
-  if (i < n) y[i] = (f16)x[i];
-}
-
 #include "ie_vision_wmma_r14.inc"
+#include "ie_vision_attn_hd72.inc"
