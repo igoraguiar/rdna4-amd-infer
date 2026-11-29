@@ -18,6 +18,9 @@
  *   - TH_LOAD_NT=0, TH_LOAD_HT=0 (R43 gfx1201 cached load rule)
  *   - 0-way LDS bank conflicts on all GEMM and Attention loads/stores
  *   - Exact piecewise Chebyshev erf GELU (max_erf_err = 1.192e-7 <= 1.0 ULP vs erff)
+ *   - gfx1100 (via ie_wmma_gfx11.inc): the two GEMMs chain their accumulators in
+ *     the native RDNA3 layout (same results bit for bit; gfx1201 code unchanged),
+ *     see "Accumulator placement" at the engine below.
  * ========================================================================== */
 
 #define VIS_R14_LDSP  __attribute__((address_space(3)))
@@ -113,6 +116,30 @@ static inline __attribute__((always_inline)) float vis_r14_gelu_erf(float x) {
  * Wave grid: 2 N-strips of 32 (wn = (w>>2)*32) x 4 M-strips of 32 (wm = (w&3)*32)
  * WMMA mapping: acc = wmma(w_frag, a_frag, acc)
  *   -> lane (hl, rl) owns n = n_tile + rl, m = m_tile + 8*hl + (0..7)
+ *
+ * Accumulator placement. gfx1201: the gfx12 builtins take and return the
+ * lane-local fragments directly, so every helper below is the identity. gfx1100:
+ * a `_gfx12` call through the ie_wmma_gfx11.inc bridge replicates both operands
+ * and permutes C in and D out on *every* call -- 48 ds_bpermute per WMMA, 320
+ * per BK=32 step for its 8 WMMAs once the compiler CSEs the shared operands,
+ * which held the engine at ~16 TFLOP/s. So on gfx1100 the four accumulators
+ * stay in the native gfx11 layout across the whole K loop (chained v_wmma;
+ * bit-exact, tools/wmma_gfx1100_check.c --chain), the four operands are
+ * replicated once each (each feeds two WMMAs: 64 shuffles per step) and the
+ * accumulators are canonicalised once, at the top of the epilogue.
+ *   The canonicalisation is a lane shuffle, so it runs before the epilogue's
+ * `gm >= M` / `gn >= N` guards with the whole wave active -- the rule from the
+ * hd72 attention, where a shuffle under a divergent guard read 0 from the
+ * inactive lanes and zeroed the odd head dims (ie_vision_attn_hd72.inc). With
+ * today's shapes those two guards happen to be shuffle-safe (gm differs by 8
+ * between the half-waves, so `gm >= M` diverges only for M % 16 == 8, and
+ * `gn >= N` diverges across rl, but from_native's partner l^16 shares rl and
+ * the predicate); that is not something to rely on, and shuffling first costs
+ * 64 instructions once. Zero needs no permutation in either layout.
+ *   Native layout is (m = 2v+g, n = lane&15) versus canonical (m = 8g+v, n =
+ * lane&15): a lane's 8 elements are alternating m rows rather than 8 consecutive
+ * ones, which is why the epilogue (bias/ls/res vector loads, 16 B stores) wants
+ * the canonical layout and the accumulators cannot be read out natively.
  * ========================================================================== */
 
 typedef struct {
@@ -123,28 +150,70 @@ typedef struct {
 static LDS vis_r14_gemm_lds_t vis_r14_gemm_lds __attribute__((aligned(16)));
 _Static_assert(sizeof(vis_r14_gemm_lds_t) == 12288u, "vis_r14_gemm_lds_t must be 12,288 B (4 WGs/CU)");
 
+#if defined(__gfx1100__)
+typedef ie11_h16 vis_r14_gfrag; /* replicated WMMA A/B operand */
+typedef ie11_f8 vis_r14_gacc;   /* native gfx11 accumulator layout */
+
+static inline __attribute__((always_inline)) vis_r14_gfrag vis_r14_g_rep(vis_r14_h8 v) {
+  return ie11_rep_16(v);
+}
+static inline __attribute__((always_inline)) vis_r14_gacc vis_r14_g_mma(vis_r14_gfrag a, vis_r14_gfrag b, vis_r14_gacc c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+static inline __attribute__((always_inline)) vis_r14_f8 vis_r14_g_acc_out(vis_r14_gacc a) {
+  return __builtin_bit_cast(vis_r14_f8, ie11_from_native(__builtin_bit_cast(ie11_i8, a)));
+}
+#else
+typedef vis_r14_h8 vis_r14_gfrag;
+typedef vis_r14_f8 vis_r14_gacc;
+
+static inline __attribute__((always_inline)) vis_r14_gfrag vis_r14_g_rep(vis_r14_h8 v) { return v; }
+static inline __attribute__((always_inline)) vis_r14_gacc vis_r14_g_mma(vis_r14_gfrag a, vis_r14_gfrag b, vis_r14_gacc c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+}
+static inline __attribute__((always_inline)) vis_r14_f8 vis_r14_g_acc_out(vis_r14_gacc a) { return a; }
+#endif
+#define VIS_R14_GACC_ZERO ((vis_r14_gacc)(0.0f))
+
 static inline __attribute__((always_inline)) u32 vis_r14_gemm_off(u32 r, u32 c8) {
   return (r << 5u) + ((c8 ^ ((r >> 1u) & 3u)) << 3u);
 }
 
+/* One BK=16 half of a K step: 4 operand fragments from LDS, each replicated
+ * once and fed to two chained WMMAs. acc[] stays native (gfx1100) across the
+ * whole K loop; see the engine comment above. */
 static inline __attribute__((always_inline)) void vis_r14_gemm_mma_ks(
-    vis_r14_f8 acc[2][2], u32 wn, u32 wm, u32 rl, u32 hl, u32 ks) {
+    vis_r14_gacc acc[2][2], u32 wn, u32 wm, u32 rl, u32 hl, u32 ks) {
   const u32 c8 = (ks << 1u) + hl;
   const vis_r14_h8 a0 = *(const VIS_R14_LDSP vis_r14_h8 *)(vis_r14_gemm_lds.a + vis_r14_gemm_off(wn + rl, c8));
   const vis_r14_h8 a1 = *(const VIS_R14_LDSP vis_r14_h8 *)(vis_r14_gemm_lds.a + vis_r14_gemm_off(wn + 16u + rl, c8));
   const vis_r14_h8 w0 = *(const VIS_R14_LDSP vis_r14_h8 *)(vis_r14_gemm_lds.w + vis_r14_gemm_off(wm + rl, c8));
   const vis_r14_h8 w1 = *(const VIS_R14_LDSP vis_r14_h8 *)(vis_r14_gemm_lds.w + vis_r14_gemm_off(wm + 16u + rl, c8));
+  const vis_r14_gfrag ar0 = vis_r14_g_rep(a0), ar1 = vis_r14_g_rep(a1);
+  const vis_r14_gfrag wr0 = vis_r14_g_rep(w0), wr1 = vis_r14_g_rep(w1);
   __builtin_amdgcn_sched_barrier(0);
-  acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(w0, a0, acc[0][0]);
-  acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(w1, a0, acc[0][1]);
-  acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(w0, a1, acc[1][0]);
-  acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(w1, a1, acc[1][1]);
+  acc[0][0] = vis_r14_g_mma(wr0, ar0, acc[0][0]);
+  acc[0][1] = vis_r14_g_mma(wr1, ar0, acc[0][1]);
+  acc[1][0] = vis_r14_g_mma(wr0, ar1, acc[1][0]);
+  acc[1][1] = vis_r14_g_mma(wr1, ar1, acc[1][1]);
   __builtin_amdgcn_sched_barrier(0);
 }
 
+/* Takes the accumulators in whatever layout vis_r14_g_mma produced and
+ * canonicalises them (gfx1100) with the whole wave active, before the
+ * row/column guards below. gfx1201: `acc` aliases `acc_n` untouched. */
 static inline __attribute__((always_inline)) void vis_r14_gemm_epilogue(
-    vis_r14_f8 acc[2][2], const G float *bias, const G float *ls, const G float *res, G void *C,
+    vis_r14_gacc acc_n[2][2], const G float *bias, const G float *ls, const G float *res, G void *C,
     u32 n0, u32 m0, u32 N, u32 M, u32 act, u32 out_f16) {
+#if defined(__gfx1100__)
+  vis_r14_f8 acc[2][2];
+  acc[0][0] = vis_r14_g_acc_out(acc_n[0][0]);
+  acc[0][1] = vis_r14_g_acc_out(acc_n[0][1]);
+  acc[1][0] = vis_r14_g_acc_out(acc_n[1][0]);
+  acc[1][1] = vis_r14_g_acc_out(acc_n[1][1]);
+#else
+  vis_r14_f8 (*const acc)[2] = acc_n;
+#endif
   const u32 t = tid();
   const u32 w = (u32)__builtin_amdgcn_readfirstlane((int)(t >> 5u));
   const u32 l = vis_r14_lane_pin();
@@ -289,11 +358,11 @@ KERNEL ie_vis_gemm_wmma_f16(
   const u32 lw0_off = vis_r14_gemm_off(ra, ca8);
   const u32 lw1_off = vis_r14_gemm_off(ra + 64u, ca8);
 
-  vis_r14_f8 acc[2][2];
-  acc[0][0] = (vis_r14_f8)(0.0f);
-  acc[0][1] = (vis_r14_f8)(0.0f);
-  acc[1][0] = (vis_r14_f8)(0.0f);
-  acc[1][1] = (vis_r14_f8)(0.0f);
+  vis_r14_gacc acc[2][2];
+  acc[0][0] = VIS_R14_GACC_ZERO;
+  acc[0][1] = VIS_R14_GACC_ZERO;
+  acc[1][0] = VIS_R14_GACC_ZERO;
+  acc[1][1] = VIS_R14_GACC_ZERO;
 
   const u32 n32 = K >> 5u;
   if (n32 > 0u) {
@@ -389,11 +458,11 @@ KERNEL ie_vis_gemm_wmma_q8(
   const u32 lw0_off = vis_r14_gemm_off(rb, (hb << 1u) + 0u);
   const u32 lw1_off = vis_r14_gemm_off(rb, (hb << 1u) + 1u);
 
-  vis_r14_f8 acc[2][2];
-  acc[0][0] = (vis_r14_f8)(0.0f);
-  acc[0][1] = (vis_r14_f8)(0.0f);
-  acc[1][0] = (vis_r14_f8)(0.0f);
-  acc[1][1] = (vis_r14_f8)(0.0f);
+  vis_r14_gacc acc[2][2];
+  acc[0][0] = VIS_R14_GACC_ZERO;
+  acc[0][1] = VIS_R14_GACC_ZERO;
+  acc[1][0] = VIS_R14_GACC_ZERO;
+  acc[1][1] = VIS_R14_GACC_ZERO;
 
   vis_r14_u4 pa = a_ok ? vis_r14_ld_u4_a4(a_row) : (vis_r14_u4)(0u);
   f16 wd = w_ok ? *(const G f16 *)w_row : (f16)0.0f;
@@ -997,3 +1066,4 @@ KERNEL ie_vis_merge_2x2_f16(
 #undef VIS_R14_ISQ2
 #undef VIS_R14_LOG2E
 #undef VIS_R14_LDSP
+#undef VIS_R14_GACC_ZERO
