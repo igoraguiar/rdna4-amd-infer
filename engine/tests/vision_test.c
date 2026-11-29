@@ -65,11 +65,12 @@ int main(int argc, char **argv) {
   /* Default GPU path is f16-activation WMMA (max diff ~0.05, cos_sim ~0.9999998);
    * the scalar f32 path (IE_VISION_WMMA=0) stays ~1e-4. Both sit well under these
    * limits; the independent mtmd-debug oracle check below stays strict. */
-  if (max_diff > 0.1 || cos_sim < 0.99999) {
+  /* NaN-safe: every comparison is written so an NaN metric fails. */
+  if (!(max_diff <= 0.1) || !(cos_sim >= 0.99999)) {
     fprintf(stderr, "FAIL GPU vs CPU mismatch!\n");
     fail = 1;
   }
-  if (fabsf(e_gpu.embd[0] - (-0.2859f)) > 0.01f || fabsf(e_gpu.embd[1] - (-0.6618f)) > 0.01f) {
+  if (!(fabsf(e_gpu.embd[0] - (-0.2859f)) <= 0.01f) || !(fabsf(e_gpu.embd[1] - (-0.6618f)) <= 0.01f)) {
     fprintf(stderr, "FAIL GPU vs mtmd-debug reference!\n");
     fail = 1;
   }

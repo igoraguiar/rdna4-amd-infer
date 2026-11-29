@@ -49,6 +49,25 @@ typedef struct {
   size_t total_bytes;
 } ink_layer_pack;
 
+/* Qwen3.5/3.8 per-block weight pack (same staging idea as the Inkling-2 pack above):
+ * one contiguous pinned payload per block so the whole block crosses PCIe as a single
+ * async H2D on the copy stream while the GPU runs the previous block. Every tensor is
+ * already in device format (F32 / F16 / Q8_0 raw bytes), so a pack is plain memcpy. */
+typedef struct {
+  size_t off_qkv_w, off_qkv_b, off_out_w, off_out_b, off_up_w, off_up_b, off_dn_w, off_dn_b;
+  size_t off_ln1_w, off_ln1_b, off_ln2_w, off_ln2_b;
+  size_t total_bytes;
+} qwen_layer_pack;
+
+/* The non-block payloads that share the two ping-pong slots with the block packs, and
+ * the slot capacity = max(every block pack, init, tail, mm.2). */
+typedef struct {
+  size_t sz_init, sz_tail, sz_mm2, slot_bytes;
+  size_t off_init_bp;                                 /* b_patch inside the init payload */
+  size_t off_tail_lnb, off_tail_mm0w, off_tail_mm0b; /* inside the tail payload (post_ln + mm.0) */
+  size_t off_mm2_b;                                   /* inside the mm.2 payload */
+} qwen_pack;
+
 struct vision_ctx {
   gguf_file g;
   int arch;            /* VIS_ARCH_QWEN35 or VIS_ARCH_INKLING2V */
@@ -77,6 +96,7 @@ struct vision_ctx {
   const gguf_tensor *mm2_w, *mm2_b;         /* both */
   size_t max_wbytes;
   size_t ink_slot0_bytes, ink_slot1_bytes; /* asymmetric ping-pong slots (slot1 holds larger mm.1) */
+  qwen_pack qwen_pk;                      /* qwen35 ping-pong slot sizing + stage payload offsets */
   /* BF16 (GGUF type 30) weights re-typed to F16 buffers; freed in vision_close */
   void *f16_buf[VIS_MAX_F16_BUF];
   uint32_t n_f16_buf;
@@ -284,6 +304,82 @@ static void ink_fill_pack(const vision_ctx *vc, const vis_blk *b, const ink_laye
   tensor_to_f32(b->ls2_w, (float *)(dst + p->off_ls2),   D);
 }
 
+static void qwen_calc_pack(const vis_blk *b, qwen_layer_pack *p) {
+  /* Every offset derives from the tensor's own nbytes, so layout and fill agree even
+   * if a bias were not the F32 the kernels read it as (the pre-pack code made the same
+   * assumption; ln/bias tensors are F32 in every qwen3vl mmproj so far). */
+  size_t off = 0;
+#define QP_PUT(f, t) p->f = off; off = align256(off + (size_t)(t)->nbytes)
+  QP_PUT(off_qkv_w, b->qkv_w);
+  QP_PUT(off_qkv_b, b->qkv_b);
+  QP_PUT(off_out_w, b->out_w);
+  QP_PUT(off_out_b, b->out_b);
+  QP_PUT(off_up_w,  b->up_w);
+  QP_PUT(off_up_b,  b->up_b);
+  QP_PUT(off_dn_w,  b->dn_w);
+  QP_PUT(off_dn_b,  b->dn_b);
+  QP_PUT(off_ln1_w, b->ln1_w);
+  QP_PUT(off_ln1_b, b->ln1_b);
+  QP_PUT(off_ln2_w, b->ln2_w);
+  QP_PUT(off_ln2_b, b->ln2_b);
+#undef QP_PUT
+  p->total_bytes = off;
+}
+
+static void qwen_fill_pack(const vis_blk *b, const qwen_layer_pack *p, uint8_t *dst) {
+#define QP_CP(f, t) memcpy(dst + p->f, (t)->data, (size_t)(t)->nbytes)
+  QP_CP(off_qkv_w, b->qkv_w);
+  QP_CP(off_qkv_b, b->qkv_b);
+  QP_CP(off_out_w, b->out_w);
+  QP_CP(off_out_b, b->out_b);
+  QP_CP(off_up_w,  b->up_w);
+  QP_CP(off_up_b,  b->up_b);
+  QP_CP(off_dn_w,  b->dn_w);
+  QP_CP(off_dn_b,  b->dn_b);
+  QP_CP(off_ln1_w, b->ln1_w);
+  QP_CP(off_ln1_b, b->ln1_b);
+  QP_CP(off_ln2_w, b->ln2_w);
+  QP_CP(off_ln2_b, b->ln2_b);
+#undef QP_CP
+}
+
+/* Patch-embedding payload: w_patch (F32 [D, 3*P*P]) + b_patch. */
+static void qwen_fill_init(const vision_ctx *vc, uint8_t *dst) {
+  const size_t pw = (size_t)vc->dim * 3u * vc->patch_size * vc->patch_size * 4u;
+  memcpy(dst, vc->w_patch, pw);
+  memcpy(dst + vc->qwen_pk.off_init_bp, vc->b_patch, (size_t)vc->dim * 4u);
+}
+
+/* Tail payload: post_ln w/b + mm.0 w/b. */
+static void qwen_fill_tail(const vision_ctx *vc, uint8_t *dst) {
+  const qwen_pack *const pk = &vc->qwen_pk;
+  const size_t D4 = (size_t)vc->dim * 4u;
+  memcpy(dst, vc->post_ln_w->data, D4);
+  memcpy(dst + pk->off_tail_lnb, vc->post_ln_b->data, D4);
+  memcpy(dst + pk->off_tail_mm0w, vc->mm0_w->data, (size_t)vc->mm0_w->nbytes);
+  memcpy(dst + pk->off_tail_mm0b, vc->mm0_b->data, (size_t)vc->mm0_b->nbytes);
+}
+
+static void qwen_fill_mm2(const vision_ctx *vc, uint8_t *dst) {
+  memcpy(dst, vc->mm2_w->data, (size_t)vc->mm2_w->nbytes);
+  memcpy(dst + vc->qwen_pk.off_mm2_b, vc->mm2_b->data, (size_t)vc->mm2_b->nbytes);
+}
+
+/* Lazy host-pinned double-buffered async staging shared by both WMMA GPU paths: the
+ * dedicated copy stream, per-slot H2D-done / compute-done events, and two pinned host
+ * slots (host RAM only; the device slots live in the per-encode temporary arena). */
+static void vis_staging_init(vision_ctx *vc, size_t cap0, size_t cap1) {
+  if (vc->vis_cs) return;
+  vc->pin_slot_cap[0] = cap0;
+  vc->pin_slot_cap[1] = cap1;
+  vc->vis_cs = gpu_vis_stream_create();
+  for (int s = 0; s < 2; s++) {
+    vc->ev_h2d[s] = gpu_vis_event_create();
+    vc->ev_done[s] = gpu_vis_event_create();
+    vc->pin_slot[s] = gpu_vis_host_alloc(vc->pin_slot_cap[s]);
+  }
+}
+
 vision_ctx *vision_open(const char *mmproj_path, const char *hsaco_hint, uint32_t expected_proj_dim) {
   init_f16_lut();
   vision_ctx *vc = calloc(1, sizeof *vc);
@@ -412,6 +508,9 @@ vision_ctx *vision_open(const char *mmproj_path, const char *hsaco_hint, uint32_
         vis_retype_bf16_to_f16(vc, ws[k]);
         if (ws[k]->nbytes > vc->max_wbytes) vc->max_wbytes = (size_t)ws[k]->nbytes;
       }
+      qwen_layer_pack qp;
+      qwen_calc_pack(b, &qp);
+      if (qp.total_bytes > vc->qwen_pk.slot_bytes) vc->qwen_pk.slot_bytes = qp.total_bytes;
     }
 #undef GETB
   }
@@ -441,6 +540,20 @@ vision_ctx *vision_open(const char *mmproj_path, const char *hsaco_hint, uint32_
     vis_retype_bf16_to_f16(vc, vc->mm2_w);
     if (vc->mm0_w->nbytes > vc->max_wbytes) vc->max_wbytes = (size_t)vc->mm0_w->nbytes;
     if (vc->mm2_w->nbytes > vc->max_wbytes) vc->max_wbytes = (size_t)vc->mm2_w->nbytes;
+    /* Stage payloads sharing the ping-pong slots with the block packs (qwen_pack). */
+    const size_t D4 = (size_t)vc->dim * 4u;
+    const size_t pw_bytes = (size_t)vc->dim * 3u * vc->patch_size * vc->patch_size * 4u;
+    vc->qwen_pk.off_init_bp = align256(pw_bytes);
+    vc->qwen_pk.sz_init = align256(vc->qwen_pk.off_init_bp + D4);
+    vc->qwen_pk.off_tail_lnb = D4;
+    vc->qwen_pk.off_tail_mm0w = align256(2u * D4);
+    vc->qwen_pk.off_tail_mm0b = align256(vc->qwen_pk.off_tail_mm0w + (size_t)vc->mm0_w->nbytes);
+    vc->qwen_pk.sz_tail = align256(vc->qwen_pk.off_tail_mm0b + (size_t)vc->mm0_b->nbytes);
+    vc->qwen_pk.off_mm2_b = align256((size_t)vc->mm2_w->nbytes);
+    vc->qwen_pk.sz_mm2 = align256(vc->qwen_pk.off_mm2_b + (size_t)vc->mm2_b->nbytes);
+    if (vc->qwen_pk.sz_init > vc->qwen_pk.slot_bytes) vc->qwen_pk.slot_bytes = vc->qwen_pk.sz_init;
+    if (vc->qwen_pk.sz_tail > vc->qwen_pk.slot_bytes) vc->qwen_pk.slot_bytes = vc->qwen_pk.sz_tail;
+    if (vc->qwen_pk.sz_mm2 > vc->qwen_pk.slot_bytes) vc->qwen_pk.slot_bytes = vc->qwen_pk.sz_mm2;
   }
 
   if (gpu_vis_ready()) {
@@ -1151,14 +1264,7 @@ static void vit_run_inkling2_gpu(vision_ctx *vc, const uint16_t *patches_f16, co
   /* Lazy host-pinned double-buffered async staging (0.0 MiB VRAM!) */
   if (!vc->vis_cs) {
     const size_t pw_pack = align256((size_t)D * patch_in * 2u) + align256((size_t)4u * D * 4u);
-    vc->pin_slot_cap[0] = vc->ink_slot0_bytes;
-    vc->pin_slot_cap[1] = vc->ink_slot1_bytes > pw_pack ? vc->ink_slot1_bytes : pw_pack;
-    vc->vis_cs = gpu_vis_stream_create();
-    for (int s = 0; s < 2; s++) {
-      vc->ev_h2d[s] = gpu_vis_event_create();
-      vc->ev_done[s] = gpu_vis_event_create();
-      vc->pin_slot[s] = gpu_vis_host_alloc(vc->pin_slot_cap[s]);
-    }
+    vis_staging_init(vc, vc->ink_slot0_bytes, vc->ink_slot1_bytes > pw_pack ? vc->ink_slot1_bytes : pw_pack);
   }
 
   /* Single temporary VRAM arena (borrows idle LLM b->arena in ie-serve -> 0.0 MiB extra VRAM!) */
@@ -1447,52 +1553,55 @@ static void vit_run_gpu(const vision_ctx *vc, const float *patches_host, const f
  * and attention runs on the f16 WMMA hd=72 kernel (ie_vis_attn_wmma_hd72, head dims
  * zero-padded 72->80) with ie_vis_rope2d_f16 applied to Q/K first. Only the GEMM A
  * feed-ins are rounded to f16; the d_x residual stream and the final projection stay
- * f32, so f32->f16 roundings do not accumulate across layers. ---- */
-static void qwen_wmma_gemm(const vision_ctx *vc, const gguf_tensor *w, const gguf_tensor *bias,
-                           void *d_w, void *d_b, const void *d_A, const void *d_res, void *d_C,
-                           uint32_t N, uint32_t M, uint32_t K, uint32_t act, uint32_t out_f16) {
-  gpu_vis_h2d(d_w, w->data, (size_t)w->nbytes);
-  void *bp = NULL;
-  if (bias) {
-    gpu_vis_h2d(d_b, bias->data, (size_t)M * 4u);
-    bp = d_b;
-  }
-  void *A = (void *)d_A, *W = d_w, *R = (void *)d_res, *C = d_C, *LS = NULL;
-  void *args[] = {&A, &W, &bp, &LS, &R, &C, &N, &M, &K, &act, &out_f16};
+ * f32, so f32->f16 roundings do not accumulate across layers.
+ *
+ * Weights are streamed per encode (zero persistent VRAM), but never on the compute
+ * stream's critical path: each block's weights + biases + LN vectors are one pinned
+ * pack (qwen_calc_pack) copied into one of two device slots on the dedicated copy
+ * stream vis_cs while the GPU runs the previous block -- the same ping-pong as the
+ * Inkling-2 path above. Synchronous per-tensor H2D left the GPU idle for the whole
+ * PCIe transfer (~43 ms of a 245 ms 1344x768 encode); now only the first block's
+ * pack and the mm.2 pack (nothing left to overlap with) are partly exposed.
+ * Device slots are part of the temporary per-encode arena and freed before return. ---- */
+
+static void qwen_wmma_gemm_ws(const vision_ctx *vc, uint32_t wtype, const void *d_W, const void *d_bias,
+                              const void *d_A, const void *d_res, void *d_C,
+                              uint32_t N, uint32_t M, uint32_t K, uint32_t act, uint32_t out_f16) {
+  void *A = (void *)d_A, *W = (void *)d_W, *B = (void *)d_bias, *R = (void *)d_res, *C = d_C, *LS = NULL;
+  void *args[] = {&A, &W, &B, &LS, &R, &C, &N, &M, &K, &act, &out_f16};
   const unsigned gx = (M + 127u) / 128u, gy = (N + 63u) / 64u;
-  if (w->type == 1u) { /* F16 */
+  if (wtype == 1u) { /* F16 */
     gpu_vis_launch(vc->k_wmma_f16, gx, gy, 1, 256, 1, 1, args);
-  } else if (w->type == 8u) { /* Q8_0 */
+  } else if (wtype == 8u) { /* Q8_0 */
     gpu_vis_launch(vc->k_wmma_q8, gx, gy, 1, 256, 1, 1, args);
   } else {
-    ie_die("vision GPU WMMA: unsupported weight type %u (%s)", w->type, w->name);
+    ie_die("vision GPU WMMA: unsupported weight type %u", wtype);
   }
 }
 
-static void qwen_ln_f16(const vision_ctx *vc, const gguf_tensor *w, const gguf_tensor *b,
-                        void *d_b, const void *d_x, void *d_y, uint32_t N, uint32_t D) {
-  char *bw = (char *)d_b;
-  char *bb = bw + (size_t)D * 4u;
-  gpu_vis_h2d(bw, w->data, (size_t)D * 4u);
-  gpu_vis_h2d(bb, b->data, (size_t)D * 4u);
-  void *X = (void *)d_x, *W = bw, *B = bb, *Y16 = d_y, *Y32 = NULL;
+static void qwen_ln_f16_ws(const vision_ctx *vc, const void *d_w, const void *d_b,
+                           const void *d_x, void *d_y, uint32_t N, uint32_t D) {
+  void *X = (void *)d_x, *W = (void *)d_w, *B = (void *)d_b, *Y16 = d_y, *Y32 = NULL;
   uint32_t nn = N, dd = D, in16 = 0u;
   float eps = vc->eps;
   void *args[] = {&X, &W, &B, &Y16, &Y32, &nn, &dd, &eps, &in16};
   gpu_vis_launch(vc->k_ln_f16, N, 1, 1, 256, 1, 1, args);
 }
 
-static void vit_run_qwen35_wmma_gpu(const vision_ctx *vc, const float *patches_host, const float *pos_host,
+static void vit_run_qwen35_wmma_gpu(vision_ctx *vc, const float *patches_host, const float *pos_host,
                                     const float *rcos_host, const float *rsin_host, uint32_t N, float *out_host) {
   const uint32_t D = vc->dim, F = vc->ffn, nh = vc->n_head, hd = vc->hd;
   const uint32_t patch_in = 3u * vc->patch_size * vc->patch_size;
   const uint32_t m2 = vc->merge_size * vc->merge_size;
   const uint32_t n_tok = N / m2;
   const uint32_t mdim = D * m2; /* 4608 */
+  const qwen_pack *const pk = &vc->qwen_pk;
   /* d_qf holds (in turn) f32 patches [N,patch_in], f16 qkv [N,3D], f16 ffn_up [N,F], f16 mm.0 [n_tok,4D]. */
   const size_t qf_cols = F > 3u * D ? F : 3u * D;
   const size_t qf_bytes = (size_t)N * qf_cols * 2u > (size_t)N * patch_in * 4u
                               ? (size_t)N * qf_cols * 2u : (size_t)N * patch_in * 4u;
+
+  vis_staging_init(vc, pk->slot_bytes, pk->slot_bytes);
 
   void *d_x = gpu_vis_alloc((size_t)N * D * 4u);
   void *d_h = gpu_vis_alloc((size_t)N * D * 2u); /* f16 LN output */
@@ -1500,31 +1609,52 @@ static void vit_run_qwen35_wmma_gpu(const vision_ctx *vc, const float *patches_h
   void *d_att = gpu_vis_alloc((size_t)N * D * 2u); /* f16 attention out */
   void *d_rcos = gpu_vis_alloc((size_t)N * (hd / 2u) * 4u);
   void *d_rsin = gpu_vis_alloc((size_t)N * (hd / 2u) * 4u);
-  const size_t pw_bytes = (size_t)D * patch_in * 4u;
-  void *d_w = gpu_vis_alloc(vc->max_wbytes > pw_bytes ? vc->max_wbytes : pw_bytes);
-  const size_t bmax = (size_t)(vc->proj_dim > 2u * D ? vc->proj_dim : 2u * D) * 4u;
-  void *d_b = gpu_vis_alloc(bmax > (size_t)mdim * 4u ? bmax : (size_t)mdim * 4u);
+  /* Two ping-pong weight slots replace the old single synchronous d_w + d_b. */
+  uint8_t *d_wslots = gpu_vis_alloc(2u * pk->slot_bytes);
+  uint8_t *const d_wslot[2] = {d_wslots, d_wslots + pk->slot_bytes};
   void *d_out = gpu_vis_alloc((size_t)n_tok * vc->proj_dim * 4u);
+
+  /* Step 0 on the copy stream: the patch-embedding payload into slot 1, then blk.0's
+   * pack into slot 0, both issued before the (blocking) input H2D below so the DMA
+   * engine runs while the host fills the pack and copies the inputs. */
+  qwen_layer_pack pk_cur;
+  qwen_fill_init(vc, vc->pin_slot[1]);
+  gpu_vis_h2d_async(d_wslot[1], vc->pin_slot[1], pk->sz_init, vc->vis_cs);
+  gpu_vis_event_record(vc->ev_h2d[1], vc->vis_cs);
+  qwen_calc_pack(&vc->blk[0], &pk_cur);
+  qwen_fill_pack(&vc->blk[0], &pk_cur, vc->pin_slot[0]);
+  gpu_vis_h2d_async(d_wslot[0], vc->pin_slot[0], pk_cur.total_bytes, vc->vis_cs);
+  gpu_vis_event_record(vc->ev_h2d[0], vc->vis_cs);
 
   /* Patch embedding on GPU (scalar F32 GEMM, weight is F32): d_x = patches @ w_patch^T + b_patch + pos_emb,
    * streaming pos_emb into d_x first so the +pos_emb is an in-place residual (C aliases res). */
   gpu_vis_h2d(d_qf, patches_host, (size_t)N * patch_in * 4u);
   gpu_vis_h2d(d_x, pos_host, (size_t)N * D * 4u);
-  gpu_vis_h2d(d_w, vc->w_patch, pw_bytes);
-  gpu_vis_h2d(d_b, vc->b_patch, (size_t)D * 4u);
+  gpu_vis_stream_wait(NULL, vc->ev_h2d[1]);
   {
+    void *A = d_qf, *W = d_wslot[1], *B = d_wslot[1] + pk->off_init_bp, *C = d_x, *R = d_x;
     uint32_t nn = N, mm = D, kk = patch_in;
-    void *args[] = {&d_qf, &d_w, &d_b, &d_x, &d_x, &nn, &mm, &kk};
+    void *args[] = {&A, &W, &B, &C, &R, &nn, &mm, &kk};
     gpu_vis_launch(vc->k_gf32, (D + 63u) / 64u, (N + 63u) / 64u, 1, 256, 1, 1, args);
   }
   gpu_vis_h2d(d_rcos, rcos_host, (size_t)N * (hd / 2u) * 4u);
   gpu_vis_h2d(d_rsin, rsin_host, (size_t)N * (hd / 2u) * 4u);
+  gpu_vis_event_record(vc->ev_done[1], NULL);
 
+  /* 27 ViT layers with double-buffered async H2D overlap */
   const float scale = 1.0f / sqrtf((float)hd);
   for (uint32_t i = 0; i < vc->n_blk; i++) {
+    const int s = (int)(i & 1u), ns = s ^ 1;
     const vis_blk *b = &vc->blk[i];
-    qwen_ln_f16(vc, b->ln1_w, b->ln1_b, d_b, d_x, d_h, N, D);                 /* d_x f32 -> d_h f16 */
-    qwen_wmma_gemm(vc, b->qkv_w, b->qkv_b, d_w, d_b, d_h, NULL, d_qf, N, 3u * D, D, 0, 1); /* d_qf f16 */
+    uint8_t *ws = d_wslot[s];
+
+    gpu_vis_stream_wait(NULL, vc->ev_h2d[s]);
+
+    /* d_x f32 -> d_h f16 */
+    qwen_ln_f16_ws(vc, ws + pk_cur.off_ln1_w, ws + pk_cur.off_ln1_b, d_x, d_h, N, D);
+    /* d_qf f16 [N, 3D] */
+    qwen_wmma_gemm_ws(vc, b->qkv_w->type, ws + pk_cur.off_qkv_w, ws + pk_cur.off_qkv_b,
+                      d_h, NULL, d_qf, N, 3u * D, D, 0u, 1u);
     {
       uint32_t nn = N, nhl = nh, hdl = hd;
       void *args[] = {&d_qf, &d_rcos, &d_rsin, &nn, &nhl, &hdl};
@@ -1536,22 +1666,60 @@ static void vit_run_qwen35_wmma_gpu(const vision_ctx *vc, const float *patches_h
       void *args[] = {&d_qf, &d_att, &nn, &nhl, &sc};
       gpu_vis_launch(vc->k_attn_hd72, (N + 127u) / 128u, nh, 1, 256, 1, 1, args);
     }
-    qwen_wmma_gemm(vc, b->out_w, b->out_b, d_w, d_b, d_att, d_x, d_x, N, D, D, 0, 0); /* d_att f16 -> d_x f32 res */
-    qwen_ln_f16(vc, b->ln2_w, b->ln2_b, d_b, d_x, d_h, N, D);                 /* d_x f32 -> d_h f16 */
-    qwen_wmma_gemm(vc, b->up_w, b->up_b, d_w, d_b, d_h, NULL, d_qf, N, F, D, 1, 1);  /* d_qf f16 GELU */
-    qwen_wmma_gemm(vc, b->dn_w, b->dn_b, d_w, d_b, d_qf, d_x, d_x, N, D, F, 0, 0);   /* d_x f32 res */
-  }
-  /* Post-LN + 2x2 merger: d_h [N, D] viewed as [n_tok, 4*D] -> mm0 + GELU -> mm2 */
-  qwen_ln_f16(vc, vc->post_ln_w, vc->post_ln_b, d_b, d_x, d_h, N, D);
-  qwen_wmma_gemm(vc, vc->mm0_w, vc->mm0_b, d_w, d_b, d_h, NULL, d_qf, n_tok, mdim, mdim, 1, 1); /* d_qf f16 */
-  qwen_wmma_gemm(vc, vc->mm2_w, vc->mm2_b, d_w, d_b, d_qf, NULL, d_out, n_tok, vc->proj_dim, mdim, 0, 0);
+    /* d_att f16 -> d_x f32 res */
+    qwen_wmma_gemm_ws(vc, b->out_w->type, ws + pk_cur.off_out_w, ws + pk_cur.off_out_b,
+                      d_att, d_x, d_x, N, D, D, 0u, 0u);
+    qwen_ln_f16_ws(vc, ws + pk_cur.off_ln2_w, ws + pk_cur.off_ln2_b, d_x, d_h, N, D);
+    /* d_qf f16 GELU */
+    qwen_wmma_gemm_ws(vc, b->up_w->type, ws + pk_cur.off_up_w, ws + pk_cur.off_up_b,
+                      d_h, NULL, d_qf, N, F, D, 1u, 1u);
+    /* d_x f32 res */
+    qwen_wmma_gemm_ws(vc, b->dn_w->type, ws + pk_cur.off_dn_w, ws + pk_cur.off_dn_b,
+                      d_qf, d_x, d_x, N, D, F, 0u, 0u);
 
+    gpu_vis_event_record(vc->ev_done[s], NULL);
+
+    /* While the GPU runs layer i, pack and stream the next payload into slot ns
+     * (the last block's successor is the post-LN + mm.0 tail payload). */
+    gpu_vis_event_sync(vc->ev_done[ns]);
+    if (i + 1u < vc->n_blk) {
+      qwen_calc_pack(&vc->blk[i + 1u], &pk_cur);
+      qwen_fill_pack(&vc->blk[i + 1u], &pk_cur, vc->pin_slot[ns]);
+      gpu_vis_h2d_async(d_wslot[ns], vc->pin_slot[ns], pk_cur.total_bytes, vc->vis_cs);
+    } else {
+      qwen_fill_tail(vc, vc->pin_slot[ns]);
+      gpu_vis_h2d_async(d_wslot[ns], vc->pin_slot[ns], pk->sz_tail, vc->vis_cs);
+    }
+    gpu_vis_event_record(vc->ev_h2d[ns], vc->vis_cs);
+  }
+
+  /* Post-LN + 2x2 merger: d_h [N, D] viewed as [n_tok, 4*D] -> mm0 + GELU -> mm2 */
+  const int last_s = (int)((vc->n_blk - 1u) & 1u);
+  const int tail_s = last_s ^ 1;
+  uint8_t *wt = d_wslot[tail_s];
+  gpu_vis_stream_wait(NULL, vc->ev_h2d[tail_s]);
+  qwen_ln_f16_ws(vc, wt, wt + pk->off_tail_lnb, d_x, d_h, N, D);
+  qwen_wmma_gemm_ws(vc, vc->mm0_w->type, wt + pk->off_tail_mm0w, wt + pk->off_tail_mm0b,
+                    d_h, NULL, d_qf, n_tok, mdim, mdim, 1u, 1u);
+
+  /* mm.2 into the slot the last block used: the pinned refill only needs the last
+   * block's H2D to have left the host slot, and the copy stream is gated on the
+   * compute that reads the device slot, so the transfer runs behind post-LN + mm.0. */
+  gpu_vis_event_sync(vc->ev_h2d[last_s]);
+  qwen_fill_mm2(vc, vc->pin_slot[last_s]);
+  gpu_vis_stream_wait(vc->vis_cs, vc->ev_done[last_s]);
+  gpu_vis_h2d_async(d_wslot[last_s], vc->pin_slot[last_s], pk->sz_mm2, vc->vis_cs);
+  gpu_vis_event_record(vc->ev_h2d[last_s], vc->vis_cs);
+  gpu_vis_stream_wait(NULL, vc->ev_h2d[last_s]);
+  qwen_wmma_gemm_ws(vc, vc->mm2_w->type, d_wslot[last_s], d_wslot[last_s] + pk->off_mm2_b,
+                    d_qf, NULL, d_out, n_tok, vc->proj_dim, mdim, 0u, 0u);
+
+  gpu_vis_stream_sync(vc->vis_cs);
   gpu_vis_sync();
   gpu_vis_d2h(out_host, d_out, (size_t)n_tok * vc->proj_dim * 4u);
 
   gpu_vis_free(d_out);
-  gpu_vis_free(d_b);
-  gpu_vis_free(d_w);
+  gpu_vis_free(d_wslots);
   gpu_vis_free(d_rsin);
   gpu_vis_free(d_rcos);
   gpu_vis_free(d_att);
