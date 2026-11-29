@@ -29,8 +29,10 @@ export IE_EMBED_HOST=${IE_EMBED_HOST:-0}
 # 2..16 tokens use the token-reuse GEMV kernels (Q5_K: ie_gemv_q5kq8_tr*);
 # the 64-token WMMA tiles cost a whole tile below that (T=2: 177 vs 29 ms).
 export IE_GEMM_MIN=${IE_GEMM_MIN:-17}
-# These optional modules and persistent-kernel presets target gfx12.
-export IE_SALUKI_KERNELS=0 IE_INKLING_KERNELS=0 IE_MK=0
+# These optional modules target gfx12 only.
+# IE_MK: the persistent megakernel (ported to gfx1100 on 2026-11-28). Bitwise-identical
+# output; cuts T=1 decode ~0.5 ms and T=2..4 verify 0.1-0.35 ms. IE_MK=0 to opt out.
+export IE_SALUKI_KERNELS=${IE_SALUKI_KERNELS:-0} IE_INKLING_KERNELS=${IE_INKLING_KERNELS:-0} IE_MK=${IE_MK:-1}
 # ie_gdn_seq_wmma_gnorm on 2 workgroups per value head (96 CUs, 48 heads): -5 ms per 512-token chunk, bit-identical.
 export IE_GDN_SPLIT=${IE_GDN_SPLIT:-2}
 if [ ! -f "$model_path" ]; then

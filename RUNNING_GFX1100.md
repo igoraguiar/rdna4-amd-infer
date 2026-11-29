@@ -64,7 +64,7 @@ model path, the options start at `$1` (for example `sh engine/serve-gfx1100.sh -
 directly, set the same environment as the launcher (see 4.1) or you will measure a different configuration:
 
 ```bash
-export IE_Q5K_NATIVE=1 IE_EMBED_HOST=0 IE_GEMM_MIN=17 IE_SALUKI_KERNELS=0 IE_INKLING_KERNELS=0 IE_MK=0 IE_GDN_SPLIT=2
+export IE_Q5K_NATIVE=1 IE_EMBED_HOST=0 IE_GEMM_MIN=17 IE_SALUKI_KERNELS=0 IE_INKLING_KERNELS=0 IE_MK=1 IE_GDN_SPLIT=2
 M=/path/to/Qwen3.8-27B-UD-Q4_K_XL.gguf
 cd engine
 ./build-gfx1100/ie-run $M --backend gpu --hsaco build-gfx1100/ie_kernels.hsaco \
@@ -87,7 +87,7 @@ cd engine
 | `IE_EMBED_HOST` | `0` | Keeps the token embedding table in VRAM. | `1` frees VRAM but makes embedding a host round trip. |
 | `IE_GEMM_MIN` | `17` | Below 17 tokens (MTP verify, short tails), use the token-reuse GEMV kernels instead of 64-token WMMA tiles. | Keep. Lower values waste a whole tile (T=2: 177 vs 29 ms). |
 | `IE_SALUKI_KERNELS`, `IE_INKLING_KERNELS` | `0` | Turns off the RDNA4-only Saluki and Inkling modules. | Keep `0`: they target gfx12. |
-| `IE_MK` | `0` | Persistent megakernel (`build-gfx1100/ie_mk.hsaco` for 1-token decode, `build-gfx1100/ie_mk_mtp.hsaco` for `T=2..IE_MK_TMAX` speculative verify). | Set `IE_MK=1` to enable on gfx1100 (added 2026-11-28). Bitwise identical to `IE_MK=0`, works with all KV cache formats (`fp16`, `IE_KV_Q8=1`, `IE_KV_Q4=1`, `IE_KV_Q5=1`, `IE_KV_ROT=1`) and `IE_KV_GROW=1`, and cuts `T=1..4` step latency by `0.1-0.8 ms`. See 4.2. |
+| `IE_MK` | `1` | Persistent megakernel (`build-gfx1100/ie_mk.hsaco` for 1-token decode, `build-gfx1100/ie_mk_mtp.hsaco` for `T=2..IE_MK_TMAX` speculative verify). | On by default since 2026-11-28. Bitwise identical to `IE_MK=0`, works with all KV cache formats (`fp16`, `IE_KV_Q8=1`, `IE_KV_Q4=1`, `IE_KV_Q5=1`, `IE_KV_ROT=1`) and `IE_KV_GROW=1`, and cuts `T=1..4` step latency by `0.1-0.8 ms`. Set `IE_MK=0` to disable. See 4.2. |
 | `IE_GDN_SPLIT` | `2` | Runs the Gated DeltaNet sequence kernel on 2 workgroups per value head. | Keep. Bit-identical, about 5 ms faster per 512-token chunk. |
 | `ROCM_PATH` | detected | Adds `$ROCM_PATH/lib` to `LD_LIBRARY_PATH`. | Only for a non-standard ROCm location. |
 | `MODEL_GGUF` | — | Model path when none is given. | — |
@@ -113,7 +113,7 @@ cd engine
 | `IE_TS2_MIN=N`, `IE_IQ4_TR8_MIN=N` (env) | 5, 4 | Debug: the fewest verify tokens for the Q6_K/Q4_K `_ts2` kernels and the IQ4_XS `_tr8` kernel (fewer tokens use `_tr8` / `_tr`). The defaults were measured on this model with `IE_VERIFY_BENCH=1`. | Every choice gives bitwise the same results. |
 | `IE_SWIGLU1=0`, `IE_MULTI1=0` (env) | on | Debug: one-token gate + up + SwiGLU, and one-token GEMVs of one input (q/k/v, GDN in_proj + beta/alpha), back to separate launches. | The fused launches are bitwise the same and 0.5 ms/token faster. |
 | `IE_NORM_FUSE=1` (env) | off | Folds each RMSNorm into the last workgroup of the GEMV before it (129 fewer launches per token). | Slower on this card: 25.45 vs 24.87 ms/token. |
-| `IE_MK=1` (env) | off (`0`) | **Persistent megakernel on gfx1100 (added 2026-11-28):** replaces ~600 per-step HIP kernel launches with `build-gfx1100/ie_mk.hsaco` (1-token decode, 128 WGs, 192 VGPRs) and `build-gfx1100/ie_mk_mtp.hsaco` (`T=2..IE_MK_TMAX` speculative verify, 96 WGs = 1 WG/CU across all 96 CUs, 224 VGPRs). Both modules fuse lazy GDN state replay, register sliding-window Conv1D and `v_readlane_b32` state sweeps into `ie_gdn1`. Supports `IE_KV_GROW=1` and all quantized/rotated KV modules (`IE_KV_Q8=1`, `IE_KV_Q4=1`, `IE_KV_Q5=1`, `IE_KV_ROT=1`) by flushing piecewise around external attention/KV kernels (`ie_attn_long_fd`, `ie_qkn_rope_kv_rot`). **100% bitwise-identical logits** (`max_diff = 0.000e+00`) and byte-identical greedy output vs `IE_MK=0`. Cuts `T=1` decode by ~0.5-0.8 ms/token (`24.94 -> 23.96-24.41 ms/token`, `40.1 -> 41.0-41.7 tok/s`) and `T=2..4` verify by `0.10-0.35 ms/step`. | Allocates ~60 MB of VRAM for the 4-slot command ring (`mk_cmd`, `mk_bar`, `mk_done`). |
+| `IE_MK=1` (env) | on (`1`) | **Persistent megakernel on gfx1100 (added 2026-11-28, launcher default):** replaces ~600 per-step HIP kernel launches with `build-gfx1100/ie_mk.hsaco` (1-token decode, 128 WGs, 192 VGPRs) and `build-gfx1100/ie_mk_mtp.hsaco` (`T=2..IE_MK_TMAX` speculative verify, 96 WGs = 1 WG/CU across all 96 CUs, 224 VGPRs). Both modules fuse lazy GDN state replay, register sliding-window Conv1D and `v_readlane_b32` state sweeps into `ie_gdn1`. Supports `IE_KV_GROW=1` and all quantized/rotated KV modules (`IE_KV_Q8=1`, `IE_KV_Q4=1`, `IE_KV_Q5=1`, `IE_KV_ROT=1`) by flushing piecewise around external attention/KV kernels (`ie_attn_long_fd`, `ie_qkn_rope_kv_rot`). **100% bitwise-identical logits** (`max_diff = 0.000e+00`) and byte-identical greedy output vs `IE_MK=0`. Cuts `T=1` decode by ~0.5-0.8 ms/token (`24.94 -> 23.96-24.41 ms/token`, `40.1 -> 41.0-41.7 tok/s`) and `T=2..4` verify by `0.10-0.35 ms/step`. | Allocates ~60 MB of VRAM for the 4-slot command ring (`mk_cmd`, `mk_bar`, `mk_done`). |
 | `IE_MK_TMAX=N` (env) | 4 | Maximum verify batch size `T` routed through `ie_mk_mtp.hsaco` when `IE_MK=1`. At `T <= 4` (`ie_gemv_q5kq8_tr4`), the persistent megakernel beats individual stream launches; at `T >= 5` (e.g. when 4-5 drafts pass `--draft-pmin` or on prompt-lookup steps `T=9..16`), `gpu_verify` automatically dispatches direct stream launches (`ie_gdn1p` + `ie_gemv_q6kq8_ts2` + `ie_gemv_q5kq8_tr8/tr16`). | Raising `IE_MK_TMAX` above 4 (up to 16) works and remains bitwise identical, but `T >= 5` runs faster on the `_tr8`/`_tr16`/`_ts2` stream kernels than on `ie_mk_mtp.hsaco`'s 4-row `_tr4` GEMV loop. |
 | `IE_MK_MTP=0\|1\|2\|3` (env) | 3 | Controls where `IE_MK=1` is used during speculative decoding: `3` = verify steps (`T=2..IE_MK_TMAX`) + `T=1` decode; `1` = verify steps + MTP draft steps + `T=1` decode; `2` = MTP draft steps + `T=1` decode; `0` = `T=1` decode only (`gpu_verify` and MTP drafts use stream launches). | Keep `3` (default). |
 | `IE_MK_NP=N`, `IE_MK_NP_MTP=N` (env) | 128, 96 | Persistent workgroup count for `ie_mk.hsaco` (decode) and `ie_mk_mtp.hsaco` (verify). At startup `gpu_open` probes co-residency (`128 -> 96 -> 64 -> 32`) via `hipModuleOccupancyMaxActiveBlocksPerMultiprocessor` so `ie_mk_mtp.hsaco` (224 VGPRs, 29.8 KiB LDS) automatically lands on 96 WGs (1 WG/CU across all 96 CUs on RX 7900 XTX). | Setting a count above co-residency capacity will hang at the device grid barrier. Leave at the auto-probed defaults unless testing smaller grids (`64`, `32`). |
@@ -155,11 +155,10 @@ IE_GEMM_A2=0 ./build-gfx1100/ie-run $M --backend gpu --hsaco build-gfx1100/ie_ke
 
 | Goal | Command |
 |---|---|
-| Default (fp16 prompt GEMMs, MTP drafts `--draft 5`) | `sh engine/serve-gfx1100.sh` |
-| Persistent megakernel + MTP drafts (`IE_MK=1`, lowest `T=1..4` latency) | `IE_MK=1 sh engine/serve-gfx1100.sh` |
-| Persistent megakernel + rotated Q5_1 KV cache (`~2.7x` KV capacity) | `IE_MK=1 IE_KV_Q5=1 IE_KV_ROT=1 sh engine/serve-gfx1100.sh` |
-| Plain decoding (no MTP head, ~190 MB less VRAM) | `sh engine/serve-gfx1100.sh --draft 0` |
-| Plain decoding with persistent megakernel (`+1-1.6 tok/s` at `T=1`) | `IE_MK=1 sh engine/serve-gfx1100.sh --draft 0` |
+| Default (fp16 prompt GEMMs, megakernel, MTP drafts `--draft 5`) | `sh engine/serve-gfx1100.sh` |
+| Rotated Q5_1 KV cache (persistent megakernel, `~2.7x` KV capacity) | `IE_KV_Q5=1 IE_KV_ROT=1 sh engine/serve-gfx1100.sh` |
+| Plain decoding (no MTP head, ~190 MB less VRAM; megakernel on) | `sh engine/serve-gfx1100.sh --draft 0` |
+| Plain decoding without megakernel (opt out) | `IE_MK=0 sh engine/serve-gfx1100.sh --draft 0` |
 | Exact int8 prompt path (the earlier validated profile) | `IE_GEMM_A2=0 sh engine/serve-gfx1100.sh --draft 0` |
 | Long context | `sh engine/serve-gfx1100.sh --ctx 65536` |
 | Long context with VRAM to spare | `... --ctx 65536 --hsaco $PWD/engine/build-gfx1100/ie_kernels_q8.hsaco` |
