@@ -43,7 +43,8 @@ int main(int argc, char **argv) {
     fprintf(stderr, "FAIL gpu vision_encode_f32\n");
     return 1;
   }
-  printf("GPU cb64: n_tok=%u (%ux%u) in %.1f ms\n", e_gpu.n_tok, e_gpu.nx, e_gpu.ny, now_ms() - t0);
+  printf("GPU cb64: n_tok=%u (%ux%u) in %.1f ms hash=%016llx\n", e_gpu.n_tok, e_gpu.nx, e_gpu.ny, now_ms() - t0,
+         (unsigned long long)e_gpu.hash);
 
   /* Compare GPU vs CPU element-by-element */
   double max_diff = 0.0, dot = 0.0, n1 = 0.0, n2 = 0.0, sum_g = 0.0;
@@ -82,8 +83,8 @@ int main(int argc, char **argv) {
   vision_emb e_hd = {0};
   t0 = now_ms();
   vision_encode_f32(v_gpu, hd, W2, H2, &e_hd);
-  printf("GPU 1344x768 (%u merged tokens, 4032 patches): %.1f ms (row0[0]=%.4f)\n",
-         e_hd.n_tok, now_ms() - t0, e_hd.embd[0]);
+  printf("GPU 1344x768 (%u merged tokens, 4032 patches): %.1f ms (row0[0]=%.4f hash=%016llx)\n",
+         e_hd.n_tok, now_ms() - t0, e_hd.embd[0], (unsigned long long)e_hd.hash);
 
   vision_emb_free(&e_hd);
   vision_emb_free(&e_gpu);

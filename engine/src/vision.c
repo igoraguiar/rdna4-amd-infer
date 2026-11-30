@@ -217,6 +217,55 @@ static uint64_t fnv1a64(const void *p, size_t n) {
   return h;
 }
 
+/* Fast word-wise 64-bit hash for large buffers (the embedding identity returned by
+ * vision_encode_f32). A byte-serial FNV-1a is one 3-cycle multiply per byte with no
+ * ILP: ~19 ms for the 20.6 MB 1344x768 embedding, on the encode's critical path.
+ * Here four independent multiply-rotate lanes cover each 64 KiB block and the block
+ * digests are folded in order, so the value never depends on how the work is split.
+ * (The persisted image identity in ie-serve is the URL hash below, not this one.) */
+static inline uint64_t vis_rotr64(uint64_t x, unsigned r) { return (x >> r) | (x << (64u - r)); }
+
+static uint64_t vis_hash64(const void *p, size_t n) {
+  enum { BLOCK = 65536u };
+  const uint8_t *s = (const uint8_t *)p;
+  const uint64_t P1 = 11400714785074694791ull, P2 = 14029467366897019727ull, P3 = 1609587929392839161ull;
+  uint64_t h = 14695981039346656037ull;
+  while (n) {
+    const size_t bl = n > BLOCK ? BLOCK : n;
+    uint64_t a = 14695981039346656037ull + P1, b = 14695981039346656037ull + P2;
+    uint64_t c = 14695981039346656037ull, d = 14695981039346656037ull - P1;
+    size_t i = 0u;
+    for (; i + 32u <= bl; i += 32u) {
+      uint64_t w0, w1, w2, w3;
+      memcpy(&w0, s + i, 8u); memcpy(&w1, s + i + 8u, 8u);
+      memcpy(&w2, s + i + 16u, 8u); memcpy(&w3, s + i + 24u, 8u);
+      a = vis_rotr64(a + w0 * P2, 31) * P1;
+      b = vis_rotr64(b + w1 * P2, 31) * P1;
+      c = vis_rotr64(c + w2 * P2, 31) * P1;
+      d = vis_rotr64(d + w3 * P2, 31) * P1;
+    }
+    for (; i + 8u <= bl; i += 8u) {
+      uint64_t w;
+      memcpy(&w, s + i, 8u);
+      uint64_t *const lane = (i >> 3) & 1u ? ((i >> 3) & 2u ? &d : &b) : ((i >> 3) & 2u ? &c : &a);
+      *lane = vis_rotr64(*lane + w * P2, 31) * P1;
+    }
+    if (i < bl) {
+      uint64_t w = 0u;
+      memcpy(&w, s + i, bl - i);
+      d = vis_rotr64(d + w * P2, 31) * P1;
+    }
+    uint64_t acc = vis_rotr64(a, 1) + vis_rotr64(b, 7) +
+                   vis_rotr64(c, 12) + vis_rotr64(d, 18);
+    acc ^= acc >> 33; acc *= P2; acc ^= acc >> 29; acc *= P3; acc ^= acc >> 32;
+    h = (h ^ acc) * P1;
+    h ^= h >> 31;
+    s += bl;
+    n -= bl;
+  }
+  return h;
+}
+
 static const gguf_tensor *need_t(const gguf_file *g, const char *name) {
   const gguf_tensor *t = gguf_tensor_find(g, name);
   if (!t) ie_die("mmproj: missing tensor %s", name);
@@ -1049,69 +1098,107 @@ static float *inkling2_resize_pad_norm(const uint8_t *rgb, uint32_t iw, uint32_t
   return out;
 }
 
-/* ---- Qwen3.5 Host preprocessing: 2x2-merged patches, align_corners pos_emb, 2D RoPE ---- */
-static void prep_inputs(const vision_ctx *vc, const float *rgb_chw, uint32_t w, uint32_t h,
-                        float *patches_out, float *pos_out, float *rcos_out, float *rsin_out) {
+/* ---- Qwen3.5 Host preprocessing: 2x2-merged patches, align_corners pos_emb, 2D RoPE.
+ * Tokens are independent, so the work is split over threads (same job pattern as
+ * cpu_gemm_t_ex): the 1344x768 case is 4032 tokens, ~10 ms single-threaded, mostly
+ * the 4-corner pos_emb interpolation. Token t = ((my*nx + mx)*M + sy)*M + sx. ---- */
+typedef struct {
+  const vision_ctx *vc;
+  const float *rgb_chw;
+  uint32_t w, h, gh, gw, nx;
+  uint32_t t0, t1;
+  float *patches_out, *pos_out, *rcos_out, *rsin_out;
+} prep_job;
+
+static void prep_token_range(const prep_job *j) {
+  const vision_ctx *vc = j->vc;
   const uint32_t P = vc->patch_size, M = vc->merge_size, D = vc->dim;
-  const uint32_t gh = h / P, gw = w / P;
-  const uint32_t ny = gh / M, nx = gw / M;
   const uint32_t patch_in = 3u * P * P;
-  const size_t plane = (size_t)w * h;
+  const size_t plane = (size_t)j->w * j->h;
   const uint32_t og = vc->pos_grid;
   const uint32_t half = vc->hd / 2u, qtr = half / 2u;
+  const uint32_t mm = M * M;
 
   double inv_freq[32];
-  for (uint32_t j = 0; j < qtr; j++) inv_freq[j] = pow(10000.0, -2.0 * (double)j / (double)half);
+  for (uint32_t k = 0; k < qtr; k++) inv_freq[k] = pow(10000.0, -2.0 * (double)k / (double)half);
 
-  uint32_t tok = 0;
-  for (uint32_t my = 0; my < ny; my++) {
-    for (uint32_t mx = 0; mx < nx; mx++) {
-      for (uint32_t sy = 0; sy < M; sy++) {
-        for (uint32_t sx = 0; sx < M; sx++) {
-          const uint32_t py = my * M + sy;
-          const uint32_t px = mx * M + sx;
-          float *pbuf = patches_out + (size_t)tok * patch_in;
-          uint32_t pi = 0;
-          for (uint32_t c = 0; c < 3u; c++) {
-            const float *cp = rgb_chw + c * plane;
-            for (uint32_t dy = 0; dy < P; dy++) {
-              const float *rp = cp + (size_t)(py * P + dy) * w + px * P;
-              memcpy(pbuf + pi, rp, (size_t)P * 4u);
-              pi += P;
-            }
-          }
-          /* Bilinear align_corners pos_embd at (py, px) from [og, og, D] */
-          const double fy = gh > 1u ? (double)py * (og - 1u) / (double)(gh - 1u) : 0.0;
-          const double fx = gw > 1u ? (double)px * (og - 1u) / (double)(gw - 1u) : 0.0;
-          const uint32_t y0 = (uint32_t)floor(fy), y1 = y0 + 1u < og ? y0 + 1u : og - 1u;
-          const uint32_t x0 = (uint32_t)floor(fx), x1 = x0 + 1u < og ? x0 + 1u : og - 1u;
-          const float wy = (float)(fy - y0), wx = (float)(fx - x0);
-          const float w00 = (1.0f - wy) * (1.0f - wx), w01 = (1.0f - wy) * wx;
-          const float w10 = wy * (1.0f - wx), w11 = wy * wx;
-          const float *pe00 = vc->pos_embd + ((size_t)y0 * og + x0) * D;
-          const float *pe01 = vc->pos_embd + ((size_t)y0 * og + x1) * D;
-          const float *pe10 = vc->pos_embd + ((size_t)y1 * og + x0) * D;
-          const float *pe11 = vc->pos_embd + ((size_t)y1 * og + x1) * D;
-          float *pd = pos_out + (size_t)tok * D;
-          for (uint32_t d = 0; d < D; d++)
-            pd[d] = w00 * pe00[d] + w01 * pe01[d] + w10 * pe10[d] + w11 * pe11[d];
-
-          /* 2D Vision RoPE: first qtr = py, second qtr = px */
-          float *rc = rcos_out + (size_t)tok * half;
-          float *rs = rsin_out + (size_t)tok * half;
-          for (uint32_t j = 0; j < qtr; j++) {
-            const double ay = (double)py * inv_freq[j];
-            const double ax = (double)px * inv_freq[j];
-            rc[j] = (float)cos(ay);
-            rs[j] = (float)sin(ay);
-            rc[qtr + j] = (float)cos(ax);
-            rs[qtr + j] = (float)sin(ax);
-          }
-          tok++;
-        }
+  for (uint32_t tok = j->t0; tok < j->t1; tok++) {
+    const uint32_t cell = tok / mm, sub = tok - cell * mm;
+    const uint32_t my = cell / j->nx, mx = cell - my * j->nx;
+    const uint32_t sy = sub / M, sx = sub - sy * M;
+    const uint32_t py = my * M + sy;
+    const uint32_t px = mx * M + sx;
+    float *pbuf = j->patches_out + (size_t)tok * patch_in;
+    uint32_t pi = 0;
+    for (uint32_t c = 0; c < 3u; c++) {
+      const float *cp = j->rgb_chw + c * plane;
+      for (uint32_t dy = 0; dy < P; dy++) {
+        const float *rp = cp + (size_t)(py * P + dy) * j->w + px * P;
+        memcpy(pbuf + pi, rp, (size_t)P * 4u);
+        pi += P;
       }
     }
+    /* Bilinear align_corners pos_embd at (py, px) from [og, og, D] */
+    const double fy = j->gh > 1u ? (double)py * (og - 1u) / (double)(j->gh - 1u) : 0.0;
+    const double fx = j->gw > 1u ? (double)px * (og - 1u) / (double)(j->gw - 1u) : 0.0;
+    const uint32_t y0 = (uint32_t)floor(fy), y1 = y0 + 1u < og ? y0 + 1u : og - 1u;
+    const uint32_t x0 = (uint32_t)floor(fx), x1 = x0 + 1u < og ? x0 + 1u : og - 1u;
+    const float wy = (float)(fy - y0), wx = (float)(fx - x0);
+    const float w00 = (1.0f - wy) * (1.0f - wx), w01 = (1.0f - wy) * wx;
+    const float w10 = wy * (1.0f - wx), w11 = wy * wx;
+    const float *pe00 = vc->pos_embd + ((size_t)y0 * og + x0) * D;
+    const float *pe01 = vc->pos_embd + ((size_t)y0 * og + x1) * D;
+    const float *pe10 = vc->pos_embd + ((size_t)y1 * og + x0) * D;
+    const float *pe11 = vc->pos_embd + ((size_t)y1 * og + x1) * D;
+    float *pd = j->pos_out + (size_t)tok * D;
+    for (uint32_t d = 0; d < D; d++)
+      pd[d] = w00 * pe00[d] + w01 * pe01[d] + w10 * pe10[d] + w11 * pe11[d];
+
+    /* 2D Vision RoPE: first qtr = py, second qtr = px */
+    float *rc = j->rcos_out + (size_t)tok * half;
+    float *rs = j->rsin_out + (size_t)tok * half;
+    for (uint32_t k = 0; k < qtr; k++) {
+      const double ay = (double)py * inv_freq[k];
+      const double ax = (double)px * inv_freq[k];
+      rc[k] = (float)cos(ay);
+      rs[k] = (float)sin(ay);
+      rc[qtr + k] = (float)cos(ax);
+      rs[qtr + k] = (float)sin(ax);
+    }
   }
+}
+
+static void *prep_worker(void *arg) {
+  prep_token_range((const prep_job *)arg);
+  return NULL;
+}
+
+static void prep_inputs(const vision_ctx *vc, const float *rgb_chw, uint32_t w, uint32_t h,
+                        float *patches_out, float *pos_out, float *rcos_out, float *rsin_out) {
+  const uint32_t M = vc->merge_size;
+  const uint32_t gh = h / vc->patch_size, gw = w / vc->patch_size;
+  const uint32_t nx = gw / M;
+  const uint32_t N = gh * gw;
+  enum { MAX_TH = 16, MIN_TOK_PER_TH = 256u };
+  prep_job jobs[MAX_TH];
+  const prep_job base = {vc, rgb_chw, w, h, gh, gw, nx, 0u, 0u, patches_out, pos_out, rcos_out, rsin_out};
+  uint32_t nt = N / MIN_TOK_PER_TH;
+  if (nt > MAX_TH) nt = MAX_TH;
+  if (nt < 2u) {
+    jobs[0] = base;
+    jobs[0].t1 = N;
+    prep_token_range(&jobs[0]);
+    return;
+  }
+  pthread_t th[MAX_TH];
+  for (uint32_t t = 0; t < nt; t++) {
+    jobs[t] = base;
+    jobs[t].t0 = (t * N) / nt;
+    jobs[t].t1 = ((t + 1u) * N) / nt;
+    if (t > 0u) pthread_create(&th[t], NULL, prep_worker, &jobs[t]);
+  }
+  prep_token_range(&jobs[0]);
+  for (uint32_t t = 1u; t < nt; t++) pthread_join(th[t], NULL);
 }
 
 /* ---- Inkling-2-Mini Host preprocessing: row-major patches, align_corners=False pos_emb, 1-indexed Axial RoPE ---- */
@@ -2181,7 +2268,7 @@ int vision_encode_f32(vision_ctx *vc, const float *rgb_chw, uint32_t w, uint32_t
   out->nx = nx;
   out->ny = ny;
   out->proj_dim = vc->proj_dim;
-  out->hash = fnv1a64(embd, (size_t)n_tok * vc->proj_dim * 4u);
+  out->hash = vis_hash64(embd, (size_t)n_tok * vc->proj_dim * 4u);
   out->owned = 1;
   return 1;
 }
