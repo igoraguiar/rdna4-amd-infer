@@ -67,7 +67,13 @@ def check(exe, model, fast):
                 assert headers["Access-Control-Allow-Headers"] == names, response
                 assert body == b"", response
             cors(request("OPTIONS", "/v1/models", auth=False), 204)
-            cors(request("GET", "/v1/models"), 200)
+            response = request("GET", "/v1/models")
+            cors(response, 200)
+            card = json.loads(response[2])["data"][0]
+            # the llama-swap-shaped card; no --mmproj here, so text only
+            assert card["architecture"] == {"input_modalities": ["text"], "modality": "text->text", "output_modalities": ["text"]}, card
+            assert card["capabilities"] == {"function_calling": True, "vision": False}, card
+            assert card["context_length"] == card["context_window"] == card["meta"]["n_ctx"] == 1024, card
             cors(request("GET", "/v1/models", auth=False), 401)
             cors(request("GET", "/missing"), 404)
             cors(request("POST", "/v1/chat/completions", b"{}", headers={"Content-Type": "application/json"}), 400)

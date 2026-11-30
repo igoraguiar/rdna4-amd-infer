@@ -3,7 +3,7 @@
  *            [--api-key KEY] [--ctx 8192] [--draft D] ...   (--help: all options)
  * Endpoints:
  *   GET  /health                  {"status":"ok"}
- *   GET  /v1/models               the one model
+ *   GET  /v1/models               the one model; a llama-swap-shaped card (capabilities.vision with --mmproj)
  *   POST /v1/chat/completions     messages -> the Qwen chat template -> tokens;
  *                                 "stream": true gives server-sent events (SSE)
  * Threads: one engine thread owns the model and the backend (all HIP calls
@@ -1758,9 +1758,19 @@ static void *conn_main(void *arg) {
     if (strcmp(r.method, "GET")) http_error(fd, 405, "invalid_request_error", "use GET");
     else {
       sbuf b = {0};
+      /* the card in llama-swap's shape (OpenRouter's architecture block): a client finds the image input
+       * in architecture.input_modalities or capabilities.vision (--mmproj, VIS; set before listen());
+       * tools are rendered into every chat template */
+      const int vision = VIS != NULL;
       sb_puts(&b, "{\"object\":\"list\",\"data\":[{\"id\":");
       sb_json_str(&b, MODEL_ID, strlen(MODEL_ID));
-      sb_printf(&b, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"amd-infer\",\"context_length\":%u}]}", (long)T_START, O.ctx);
+      sb_printf(&b, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"amd-infer\",\"architecture\":"
+                   "{\"input_modalities\":[\"text\"%s],\"modality\":\"text%s->text\",\"output_modalities\":[\"text\"]},"
+                   "\"capabilities\":{\"function_calling\":true,\"vision\":%s},"
+                   "\"supported_parameters\":[\"tools\",\"tool_choice\"],"
+                   "\"context_length\":%u,\"context_window\":%u,\"meta\":{\"n_ctx\":%u}}]}",
+                (long)T_START, vision ? ",\"image\"" : "", vision ? "+image" : "", vision ? "true" : "false",
+                O.ctx, O.ctx, O.ctx);
       http_reply(fd, 200, "application/json", b.p, b.n);
       sb_free(&b);
     }

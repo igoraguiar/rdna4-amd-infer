@@ -70,8 +70,14 @@ Note: if `--host` is not 127.0.0.1, every device on the network that can reach t
 | Method and path | Description |
 |---|---|
 | `GET /health` | Returns `{"status":"ok"}`. The key is not checked |
-| `GET /v1/models` | Returns one model |
+| `GET /v1/models` | Returns the one model as a llama-swap-shaped card (the example below), so a front end that reads `architecture.input_modalities` or `capabilities.vision` from llama-swap reads them here too. `architecture.input_modalities` is `["text","image"]` with `--mmproj` (`modality` `text+image->text`), `["text"]` otherwise (`text->text`); `capabilities.vision` follows `--mmproj`, `capabilities.function_calling` is always `true`; `supported_parameters` is `["tools","tool_choice"]`; `context_length`, `context_window` and `meta.n_ctx` are `--ctx` |
 | `POST /v1/chat/completions` | Chat. Supports `messages`, `stream`, `stream_options.include_usage`, `max_tokens` (or `max_completion_tokens`), `temperature`, `top_p`, `top_k`, `seed`, `reasoning_effort`, `reasoning_budget` (request override, 0 for unlimited), `chat_template_kwargs.enable_thinking`, `tools`, `tool_choice` (only `"none"` is recognized) |
+
+`GET /v1/models` with `--mmproj` (without it: `"input_modalities":["text"]`, `"modality":"text->text"`, `"vision":false`):
+
+```json
+{"object":"list","data":[{"id":"Qwen3.8-27B","object":"model","created":1796006192,"owned_by":"amd-infer","architecture":{"input_modalities":["text","image"],"modality":"text+image->text","output_modalities":["text"]},"capabilities":{"function_calling":true,"vision":true},"supported_parameters":["tools","tool_choice"],"context_length":2048,"context_window":2048,"meta":{"n_ctx":2048}}]}
+```
 
 The role in `messages` can be system, user, assistant or tool (developer is treated as system). Content may be a string or an array of OpenAI content parts (`text`, plus `image_url` when `--mmproj` is loaded).
 
