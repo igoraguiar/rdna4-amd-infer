@@ -85,6 +85,24 @@ int main(int argc, char **argv) {
   vision_encode_f32(v_gpu, hd, W2, H2, &e_hd);
   printf("GPU 1344x768 (%u merged tokens, 4032 patches): %.1f ms (row0[0]=%.4f hash=%016llx)\n",
          e_hd.n_tok, now_ms() - t0, e_hd.embd[0], (unsigned long long)e_hd.hash);
+  /* The 1344x768 run has no CPU reference (it would take minutes); at least refuse a
+   * non-finite or absurd output. A barrier experiment once produced all-NaN embeddings
+   * here while the cb64 comparison above still passed. */
+  {
+    size_t n_bad = 0;
+    float mx = 0.0f;
+    for (size_t i = 0; i < (size_t)e_hd.n_tok * e_hd.proj_dim; i++) {
+      const float v = e_hd.embd[i];
+      if (!(v == v) || !(v > -1e4f && v < 1e4f)) n_bad++;
+      else if (fabsf(v) > mx) mx = fabsf(v);
+    }
+    printf("GPU 1344x768 sanity: %zu non-finite/out-of-range of %zu, max|x|=%.3f\n",
+           n_bad, (size_t)e_hd.n_tok * e_hd.proj_dim, mx);
+    if (n_bad) {
+      fprintf(stderr, "FAIL GPU 1344x768 output has %zu non-finite or out-of-range values!\n", n_bad);
+      fail = 1;
+    }
+  }
 
   vision_emb_free(&e_hd);
   vision_emb_free(&e_gpu);
